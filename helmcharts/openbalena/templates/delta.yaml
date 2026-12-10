@@ -1,0 +1,62 @@
+{{- $d := (.Values.delta).server | default dict }}
+{{- if $d.enabled }}
+{{- /*
+Delta server (images/delta): balena-engine (v3) deltas for app updates, like balenaCloud's delta.<dnsTld>.
+balena-engine runs inside the pod (privileged, emptyDir as its data root); deltas are pushed to the
+registry as <dest repo>:delta-<hash>. Devices need BALENA_SUPERVISOR_DELTA=1 and _DELTA_VERSION=3.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delta
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1   # build queue and state are per pod
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "delta" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "delta" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "delta" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: delta
+          image: {{ .Values.images.delta }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          securityContext: {privileged: true}   # balena-engine daemon (overlay2 mounts)
+          {{- include "ob.resources" (dict "root" $ "component" "delta") | nindent 10 }}
+          env:
+            - {name: BALENA_TLD, value: {{ .Values.dnsTld | quote }}}
+            - {name: BUILD_TIMEOUT_SECONDS, value: {{ $d.buildTimeoutSeconds | default 1800 | quote }}}
+            - {name: FAILURE_TTL_SECONDS, value: {{ $d.failureTtlSeconds | default 3600 | quote }}}
+            - name: TOKEN_AUTH_BUILDER_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ include "ob.secretName" . }}, key: TOKEN_AUTH_BUILDER_TOKEN}}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /ping, port: 8080}
+            periodSeconds: 20
+          livenessProbe:
+            httpGet: {path: /ping, port: 8080}
+            periodSeconds: 60
+            failureThreshold: 5
+          volumeMounts:
+            - {name: shared, mountPath: /certs, subPath: certs, readOnly: true}
+            - {name: engine, mountPath: /var/lib/balena-engine}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        # images being diffed only (removed after each delta); overlay2 needs a local filesystem
+        - name: engine
+          emptyDir: {sizeLimit: {{ $d.storageLimit | default "40Gi" }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delta
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "delta" | nindent 4 }}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+{{- end }}

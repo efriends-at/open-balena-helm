@@ -20,7 +20,7 @@ is schedulable because a pod satisfying its own affinity term is allowed when no
 Usage: include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true)
 */}}
 {{- define "ob.sharedComponents" -}}
-{{- list "api" "registry" "registry-cache" "device-proxy" "vpn" "s3" "balena-ca" "cert-manager" "haproxy" "ui" | toJson -}}
+{{- list "api" "registry" "registry-cache" "device-proxy" "delta" "vpn" "s3" "balena-ca" "cert-manager" "haproxy" "ui" | toJson -}}
 {{- end }}
 {{- define "ob.podScheduling" -}}
 {{- $v := .root.Values -}}

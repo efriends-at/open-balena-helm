@@ -139,8 +139,9 @@ fetch them **through openBalena**:
 - **`/v6/supervisor_release` (`supervisorReleaseCompat`, default on).** balenaOS' host updater for the Supervisor
   still asks this legacy endpoint, which openBalena no longer has. A sidecar in the api pod answers it from the
   device's Supervisor target, so Supervisors switch to new images (including 18 → 19+).
-- **No delta server (`delta.stub`, default on).** haproxy answers `delta.<dnsTld>` with "no delta". Otherwise the host
-  OS updater aborts on the 404 instead of falling back to a regular pull.
+- **Delta endpoint (`delta.stub`, default on).** haproxy answers `delta.<dnsTld>` with "no delta". Otherwise the host
+  OS updater aborts on the 404 instead of falling back to a regular pull. For real deltas see
+  [Delta updates](#delta-updates).
 
 The dashboard can only queue Host OS updates for **Supervisor 19+**. For older Supervisors, first set a Supervisor
 target ≥ 19 on the device. See [OS_AND_SUPERVISOR_UPDATES.md](https://github.com/ob-community/open-balena-ui/blob/main/OS_AND_SUPERVISOR_UPDATES.md)
@@ -358,6 +359,50 @@ publicTls:
   hosts: [admin, api, devices]
 ```
 
+## Delta updates
+
+openBalena has no delta server: devices download every changed image completely. `delta.server.enabled` adds one
+(`images/delta`, image `ghcr.io/efriends-at/open-balena-delta`) that makes balena-engine (v3) deltas like balenaCloud:
+
+```yaml
+delta:
+  server:
+    enabled: true
+```
+
+Then enable deltas for a fleet (or single devices; migrated devices often bring their own override):
+
+```bash
+balena env set BALENA_SUPERVISOR_DELTA 1 --fleet <org>/<fleet>
+balena env set BALENA_SUPERVISOR_DELTA_VERSION 3 --fleet <org>/<fleet>
+```
+
+How it works:
+
+- The Supervisor asks `delta.<dnsTld>/api/v3/delta?src=<running image>&dest=<target image>` with its registry token.
+  The server checks the token (signature with the api's key, pull access to both repositories).
+- If the delta does not exist yet, it is generated in the background and the Supervisor gets `504`; it retries
+  until the delta is ready, then downloads only the delta. The first device of a release waits for the generation,
+  all others get it at once. Deltas are stored in the registry as `<dest repository>:delta-<hash>`.
+- Generation pulls both images from the registry as `builder`, runs balena-engine's `/images/delta` and pushes the
+  result, one build at a time, then removes the images again (no local cache). Images of a few hundred MB take
+  seconds to a few minutes.
+- A failed or timed-out generation (`buildTimeoutSeconds`) answers `400`, so the Supervisor falls back to a regular
+  pull; the pair is retried after `failureTtlSeconds`.
+- Only the Supervisor (User-Agent `Supervisor/…`) gets `504`/`4xx`. Everything else, i.e. balenaOS' host OS updater
+  (`curl --fail` under errexit), always gets `200`: the delta if it exists, otherwise an empty name (regular pull).
+- Only v3 deltas. `BALENA_SUPERVISOR_DELTA_VERSION=2` (rsync) is answered with `400` and is not supported.
+
+Requirements and limits:
+
+- The pod runs **privileged** (balena-engine daemon inside) and uses an `emptyDir` (`storageLimit`, default 40Gi) as
+  engine storage, which must be on a local filesystem (overlay2, not NFS). It needs about twice the size of the
+  largest image during a build.
+- With `osImageCache`, pushes would fail on haproxy's registry `404` retry (registry-cache answers `500`); haproxy
+  therefore sends push checks (`HEAD /v2/…/blobs/…`) to the registry only. This also applies to `balena deploy`.
+- As in balenaCloud, a moved base image tag (e.g. `balenalib/…:bookworm` rebuilt upstream) makes deltas nearly as big
+  as the image. Pin base images by digest to keep deltas small.
+
 ## Migrating devices from balenaCloud
 
 Devices can be moved without reflashing, keeping their UUID. Tested with a Raspberry Pi Zero 2 W on balenaOS 7.4.0 /
@@ -423,8 +468,8 @@ For configs generated before this option existed, replace `balenaRootCA` with th
   reachable inside the cluster. Do not expose it.
 - The VPN pod runs `privileged` because OpenVPN needs `/dev/net/tun` and iptables.
 - Behind the edge forwarder, all clients appear with the forwarder's IP.
-- There is no cloud builder and no delta updates. As with openBalena itself, you build locally and push with
-  `balena deploy`.
+- There is no cloud builder. As with openBalena itself, you build locally and push with `balena deploy`. Delta
+  updates need the optional delta server ([Delta updates](#delta-updates)).
 - The dashboard needs direct database access through PostgREST. That is upstream's design, see
   [DIRECT_DB_ACCESS.md](https://github.com/ob-community/open-balena-ui/blob/main/DIRECT_DB_ACCESS.md). Keep it
   cluster-internal.
@@ -439,6 +484,9 @@ For configs generated before this option existed, replace `balenaRootCA` with th
 Each chart is versioned by `version` in its `Chart.yaml`. A push to `main` that raises it publishes the chart to
 `oci://ghcr.io/efriends-at/charts/<chart>:<version>` and tags the commit `<chart>-<version>`; versions that already
 exist are skipped. Pull requests run `helm lint` and render both charts.
+
+The delta server image is versioned by `images/delta/VERSION`: a push that raises it publishes
+`ghcr.io/efriends-at/open-balena-delta:<version>` (amd64 + arm64) and tags `delta-<version>`.
 
 ## License
 

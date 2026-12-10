@@ -121,6 +121,7 @@ images:
   certManager: balena/cert-manager:0.5.5
   ca: balena/ca-private:0.0.35
   wait: busybox:1.37
+  delta: ghcr.io/efriends-at/open-balena-delta:0.1.0   # delta.server, built from images/delta
   pullPolicy: IfNotPresent
 
 haproxy:
@@ -178,11 +179,20 @@ devicePublicUrls:
   #  name: openbalena-device-proxy
   #  key: apiKey
 
-# -- openBalena has no delta server. Answer delta.<dnsTld> with "no delta available" (HTTP 200,
-#    empty name) so host OS updates and Supervisor delta downloads fall back to regular pulls
-#    instead of failing on a 404.
+# -- Delta updates (delta.<dnsTld>). openBalena itself has no delta server.
+#    stub (default): haproxy answers "no delta available" (HTTP 200, empty name), so host OS updates and
+#    Supervisor delta downloads fall back to regular pulls instead of failing on a 404.
+#    server.enabled: run our delta server (images/delta) instead: balena-engine (v3) deltas as in
+#    balenaCloud. Generated on the first device request (the Supervisor retries until it is ready), then
+#    stored in the registry. Devices/fleets need BALENA_SUPERVISOR_DELTA=1 and
+#    BALENA_SUPERVISOR_DELTA_VERSION=3. Runs a privileged pod; needs the image on the node's arch.
 delta:
   stub: true
+  server:
+    enabled: false
+    storageLimit: 40Gi          # emptyDir for balena-engine: both images of the delta being built
+    buildTimeoutSeconds: 1800   # a build taking longer fails (the Supervisor then pulls normally)
+    failureTtlSeconds: 3600     # failed deltas are answered "failed" this long before a new attempt
 
 # -- Publicly trusted certificate for browser-facing hosts (needs cert-manager on the cluster)
 #    With the private CA, every admin PC must trust root-ca.pem, for the dashboard AND the api
@@ -259,4 +269,5 @@ resources:
   haproxy:      {requests: {cpu: 50m,  memory: 128Mi}, limits: {memory: 256Mi}}
   cert-manager: {requests: {cpu: 10m,  memory: 96Mi},  limits: {memory: 192Mi}}
   balena-ca:    {requests: {cpu: 10m,  memory: 64Mi},  limits: {memory: 128Mi}}
+  delta:        {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}   # only with delta.server
   init:         {requests: {cpu: 10m,  memory: 32Mi},  limits: {memory: 64Mi}}

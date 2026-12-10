@@ -19,12 +19,68 @@ jobs:
           set -euo pipefail
           for values in helmcharts/values.localdev.yaml helmcharts/values.prod.example.yaml; do
             for chart in helmcharts/openbalena helmcharts/openbalena-ui; do
-              echo "::group::$chart with $values"
-              helm lint "$chart" -f "$values" --set dnsTld=openbalena.example.com
-              helm template ob "$chart" -n openbalena -f "$values" --set dnsTld=openbalena.example.com > /dev/null
-              echo "::endgroup::"
+              for delta in false true; do
+                echo "::group::$chart with $values (delta.server.enabled=$delta)"
+                helm lint "$chart" -f "$values" --set dnsTld=openbalena.example.com --set delta.server.enabled=$delta
+                helm template ob "$chart" -n openbalena -f "$values" --set dnsTld=openbalena.example.com \
+                  --set delta.server.enabled=$delta > /dev/null
+                echo "::endgroup::"
+              done
             done
           done
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Delta server tests
+        run: node --test images/delta/lib.test.mjs
+
+  delta-image:
+    needs: lint
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # tag delta-<version>
+      packages: write   # ghcr.io/<owner>/open-balena-delta
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version
+        id: v
+        run: |
+          set -euo pipefail
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          version=$(cat images/delta/VERSION)
+          image=ghcr.io/$owner/open-balena-delta:$version
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "$image already published"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.v.outputs.build == 'true'
+        uses: docker/setup-qemu-action@v3
+      - if: steps.v.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.v.outputs.build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: steps.v.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: images/delta
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.v.outputs.image }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - if: steps.v.outputs.build == 'true'
+        run: |
+          git tag "delta-${{ steps.v.outputs.version }}"
+          git push origin "delta-${{ steps.v.outputs.version }}"
+          echo "published ${{ steps.v.outputs.image }}" >> "$GITHUB_STEP_SUMMARY"
 
   release:
     needs: lint
