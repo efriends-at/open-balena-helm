@@ -1,0 +1,190 @@
+{{- $tld := .Values.dnsTld -}}
+{{- $secret := .Values.secretName -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgrest
+  labels:
+    app.kubernetes.io/part-of: openbalena
+    app.kubernetes.io/component: postgrest
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: openbalena
+      app.kubernetes.io/component: postgrest
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: openbalena
+        app.kubernetes.io/component: postgrest
+    spec:
+      {{- include "obui.podScheduling" (dict "root" $ "component" "postgrest" "shared" false) | nindent 6 }}
+      containers:
+        - name: postgrest
+          image: {{ .Values.images.postgrest }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "obui.resources" (dict "root" $ "component" "postgrest") | nindent 10 }}
+          env:
+            # direct access to the openBalena database (see open-balena-ui DIRECT_DB_ACCESS.md);
+            # keep this Service cluster-internal
+            {{- $db := include "obui.db" . | fromJson }}
+            {{- include "obui.dbPasswordEnv" . | nindent 12 }}
+            - name: PGRST_DB_URI
+              value: {{ printf "postgres://%s:$(DB_PASSWORD)@%s:%s/%s?sslmode=%s" $db.user $db.host $db.port $db.name $db.sslmode | quote }}
+            # PostgREST switches to this role per request; the connection user itself
+            - {name: OPENBALENA_DB_ROLE, value: {{ $db.user | quote }}}
+            - name: PGRST_JWT_SECRET
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: JSON_WEB_TOKEN_SECRET}}
+          ports: [{name: http, containerPort: 8000}]
+          # If postgrest connects while the db is still starting (e.g. after a Docker Desktop
+          # restart) it caches an EMPTY schema and answers 404 for every table, which makes the
+          # ui fail its global-admin bootstrap. Healthy = 401 (anon), broken = 404 -> restart.
+          readinessProbe: &pgrstProbe
+            exec:
+              command: [node, -e, 'fetch("http://127.0.0.1:3000/user?limit=0").then(r=>process.exit(r.status===404?1:0),()=>process.exit(1))']
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            <<: *pgrstProbe
+            initialDelaySeconds: 30
+            failureThreshold: 4
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgrest
+spec:
+  selector:
+    app.kubernetes.io/part-of: openbalena
+    app.kubernetes.io/component: postgrest
+  ports: [{name: http, port: 8000, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ui
+  labels:
+    app.kubernetes.io/part-of: openbalena
+    app.kubernetes.io/component: ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: openbalena
+      app.kubernetes.io/component: ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: openbalena
+        app.kubernetes.io/component: ui
+    spec:
+      {{- include "obui.podScheduling" (dict "root" $ "component" "ui" "shared" true) | nindent 6 }}
+      hostAliases:
+        - ip: {{ .Values.haproxyClusterIP | quote }}
+          hostnames:
+            {{- range list "api" "registry2" "s3" "admin" "dashboard" }}
+            - {{ printf "%s.%s" . $tld | quote }}
+            {{- end }}
+      initContainers:
+        # the ui server exits on start if postgrest is not reachable yet
+        - name: wait-for-postgrest
+          image: busybox:1.37
+          imagePullPolicy: IfNotPresent
+          {{- include "obui.resources" (dict "root" $ "component" "init") | nindent 10 }}
+          # Service only has endpoints once postgrest is Ready (schema cache loaded, see its probe)
+          command: [sh, -c, 'until nc -z -w 2 postgrest 8000; do echo waiting for postgrest; sleep 3; done']
+      containers:
+        - name: ui
+          image: {{ .Values.images.ui }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- if ne (toString (.Values.remoteAccess).preferBash) "false" }}
+          # remoteAccess.preferBash: the dashboard hardcodes `balena-engine exec -it <ctr> /bin/sh`.
+          # Open bash when the container has it (like balenaCloud / `balena ssh`), else sh. Patches the
+          # server bundle at startup; if the upstream string changes, it logs a warning and keeps sh.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              node -e '
+                const fs = require("fs"), f = "/usr/src/app/dist/server/index.js";
+                const from = "exec -it \"$cid\" /bin/sh`";
+                const to = "exec -it \"$cid\" /bin/sh -c \"command -v bash >/dev/null 2>&1 && exec bash || exec sh\"`";
+                const s = fs.readFileSync(f, "utf8");
+                if (s.includes(from)) { fs.writeFileSync(f, s.replace(from, to)); console.log("preferBash: container terminals open bash when available"); }
+                else if (!s.includes(to)) console.warn("preferBash: shell command not found in this dashboard version, keeping /bin/sh");
+              '
+              exec docker-entrypoint.sh npm run serve
+          {{- end }}
+          {{- include "obui.resources" (dict "root" $ "component" "ui") | nindent 10 }}
+          env:
+            - {name: PORT, value: "80"}
+            # trust openBalena's private CA for server-side calls to api./s3.
+            - {name: NODE_EXTRA_CA_CERTS, value: /certs/ca-bundle.pem}
+            - {name: OPEN_BALENA_POSTGREST_URL, value: "http://postgrest:8000"}
+            - name: OPEN_BALENA_JWT_SECRET
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: JSON_WEB_TOKEN_SECRET}}
+            - {name: REACT_APP_OPEN_BALENA_UI_URL, value: {{ printf "https://admin.%s" $tld | quote }}}
+            - {name: REACT_APP_OPEN_BALENA_API_URL, value: {{ printf "https://api.%s" $tld | quote }}}
+            - {name: REACT_APP_OPEN_BALENA_API_VERSION, value: {{ .Values.apiVersion | quote }}}
+            - {name: REACT_APP_OPEN_BALENA_REMOTE_URL, value: ""}
+            {{- if .Values.devicePublicUrls.enabled }}
+            - {name: REACT_APP_DEVICE_PUBLIC_URL, value: {{ printf "https://devices.%s" $tld | quote }}}
+            - {name: REACT_APP_DEVICE_PUBLIC_URL_TAG, value: {{ .Values.devicePublicUrls.tagKey | quote }}}
+            {{- end }}
+            {{- with .Values.bootstrapUserId }}
+            - {name: OPEN_BALENA_BOOTSTRAP_USER_ID, value: {{ . | quote }}}
+            {{- end }}
+            - {name: OPEN_BALENA_S3_URL, value: {{ printf "https://s3.%s" $tld | quote }}}
+            - name: OPEN_BALENA_S3_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: REGISTRY2_S3_KEY}}
+            - name: OPEN_BALENA_S3_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: REGISTRY2_S3_SECRET}}
+            - {name: OPEN_BALENA_S3_REGISTRY_BUCKET, value: registry-data}
+            # built-in browser SSH: CONNECT proxy of the vpn (port 3128, no PROXY protocol)
+            - {name: OPEN_BALENA_TUNNEL_URL, value: {{ printf "http://vpn.%s.svc.cluster.local:3128" .Release.Namespace | quote }}}
+            - {name: OPEN_BALENA_REMOTE_PUBLIC_ORIGIN, value: {{ printf "https://admin.%s" $tld | quote }}}
+            - {name: OPEN_BALENA_REMOTE_ALLOWED_ORIGINS, value: {{ printf "https://dashboard.%s" $tld | quote }}}
+            {{- with (.Values.remoteAccess).sshHostKeys }}
+            - {name: OPEN_BALENA_SSH_HOST_KEYS, value: {{ . | quote }}}
+            {{- end }}
+            - {name: OPEN_BALENA_SSH_ALLOW_UNVERIFIED_HOST_KEYS, value: {{ (.Values.remoteAccess).allowUnverifiedHostKeys | default false | quote }}}
+            {{- if .Values.osUpdates.enabled }}
+            - {name: OPEN_BALENA_OS_METADATA_BUCKET, value: {{ .Values.osUpdates.metadataBucket | quote }}}
+            - {name: OPEN_BALENA_OS_REGISTRY_HOST, value: {{ .Values.osUpdates.registryHost | default (printf "registry2.%s" $tld) | quote }}}
+            - {name: OPEN_BALENA_OS_METADATA_URL, value: {{ default (printf "http://ui.%s.svc.cluster.local" .Release.Namespace) .Values.osUpdates.metadataUrl | quote }}}
+            {{- end }}
+            {{- with .Values.contractAllowlist }}
+            - {name: CONTRACT_ALLOWLIST, value: {{ . | quote }}}
+            {{- end }}
+            # fleet "Add device": base images cached on the pod's emptyDir (see deviceImages)
+            - {name: OPEN_BALENA_OS_IMAGE_CACHE_DIR, value: /var/cache/os-images}
+            - {name: OPEN_BALENA_OS_IMAGE_CACHE_MAX_IMAGES, value: {{ .Values.deviceImages.maxCachedImages | quote }}}
+            {{- with .Values.deviceImages.sourceUrl }}
+            - {name: OPEN_BALENA_OS_IMAGE_SOURCE_URL, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports: [{name: http, containerPort: 80}]
+          readinessProbe:
+            tcpSocket: {port: 80}
+          volumeMounts:
+            - {name: shared, mountPath: /certs, subPath: certs, readOnly: true}
+            - {name: os-images, mountPath: /var/cache/os-images}
+      volumes:
+        - name: shared
+          persistentVolumeClaim: {claimName: {{ default "openbalena-shared" (((.Values.storage).existingClaims) | default dict).shared }}}
+        - name: os-images
+          emptyDir: {sizeLimit: {{ .Values.deviceImages.cacheSizeLimit | quote }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ui
+spec:
+  selector:
+    app.kubernetes.io/part-of: openbalena
+    app.kubernetes.io/component: ui
+  ports: [{name: http, port: 80, targetPort: 80}]

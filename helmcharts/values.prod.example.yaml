@@ -1,0 +1,57 @@
+# Template for a production cluster. Copy to values.prod.yaml (gitignored) and adjust.
+# Used for BOTH charts:
+#   helm upgrade --install openbalena    ./openbalena    -n openbalena --kube-context <ctx> -f values.prod.yaml
+#   helm upgrade --install openbalena-ui ./openbalena-ui -n openbalena --kube-context <ctx> -f values.prod.yaml
+# Clusters enforcing Pod Security "restricted" need the namespace labelled privileged first:
+#   kubectl label ns openbalena pod-security.kubernetes.io/{enforce,warn,audit}=privileged
+
+dnsTld: balena.example.com              # *.balena.example.com -> your L4 entry (LoadBalancer IP)
+haproxyClusterIP: 10.43.200.200         # free IP in the cluster's service CIDR
+
+# Entry: either a dedicated L4 LoadBalancer ...
+haproxy:
+  service:
+    type: LoadBalancer
+  # ... or an existing Traefik v3 entrypoint (keep service.type ClusterIP then)
+  traefikPassthrough:
+    enabled: false
+    entryPoints: [websecure]
+    dashboardSourceRanges: []           # e.g. [203.0.113.10/32] = dashboard only from your VPN
+
+# Managed PostgreSQL (16+; 15 with db.external.pg15Compat: true)
+db:
+  external:
+    enabled: false
+    host: pg.example.com
+    port: 5432
+    name: openbalena
+    user: openbalena
+    passwordSecret: {name: db-credentials, key: password}
+    sslmode: require
+
+# Pre-created PVCs (e.g. static NFS volumes from your provider)
+storage:
+  existingClaims: {}
+  #  shared: shared
+  #  s3: s3
+
+# Publicly trusted certificate for admin./api./devices. via cert-manager (HTTP-01 needs port 80
+# of those names on the issuer's solver)
+publicTls:
+  enabled: false
+  hosts: [admin, api, devices]
+  issuerRef: {name: letsencrypt, kind: ClusterIssuer}
+
+# Public device URLs https://devices.<dnsTld>/<uuid>/ (needs an admin api key Secret)
+devicePublicUrls:
+  enabled: false
+  apiKeySecret: {name: openbalena-device-proxy, key: apiKey}
+
+# Device types offered by the api and the dashboard's OS sync (with their arch/family/manufacturer)
+contractAllowlist: ""
+
+# --- dashboard chart (openbalena-ui) ---
+apiVersion: v52.2.3                     # = images.api tag of the core chart
+bootstrapUserId: "2"                    # user.id of "admin" (2 on a fresh database)
+remoteAccess:
+  allowUnverifiedHostKeys: false

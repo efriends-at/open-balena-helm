@@ -1,0 +1,30 @@
+{{- $pt := .Values.publicTls | default dict }}
+{{- if and $pt.enabled (ne (toString ($pt.certificate).enabled) "false") }}
+{{- /*
+Publicly trusted certificate (e.g. Let's Encrypt) for the host names browsers use (dashboard +
+the api it calls), so admins do not need to install the private root CA. Issued by an existing
+cert-manager issuer; haproxy serves it by SNI (see haproxy.yaml). Devices keep working: balenaOS
+trusts public CAs, and everything else stays on the private CA.
+*/}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openbalena-public-tls
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $pt.secretName | default "openbalena-public-tls" }}
+  issuerRef:
+    name: {{ ($pt.issuerRef).name | default "letsencrypt" }}
+    kind: {{ ($pt.issuerRef).kind | default "ClusterIssuer" }}
+  # ECDSA like openBalena's own certificates: haproxy prefers an ECDSA certificate (even the
+  # private wildcard) over an RSA exact match when the client supports ECDSA - i.e. browsers
+  # would still get the private certificate with an RSA key here.
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  dnsNames:
+    {{- range ($pt.hosts | default (list "admin" "api")) }}
+    - {{ printf "%s.%s" . $.Values.dnsTld }}
+    {{- end }}
+{{- end }}

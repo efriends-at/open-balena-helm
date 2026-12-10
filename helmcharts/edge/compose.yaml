@@ -1,0 +1,25 @@
+# Docker Desktop publishes Kubernetes LoadBalancer services on localhost only.
+# Real balena devices in the LAN must reach ports 80/443 on the Mac's LAN IP, so this
+# tiny TCP forwarder (plain `docker -p`, which Docker Desktop binds on all interfaces)
+# relays to the haproxy ClusterIP (reachable from the Docker Desktop VM).
+#
+# Note: haproxy/api/vpn see the forwarder as client IP (fine for local development).
+name: openbalena-edge
+
+x-forward: &forward
+  image: alpine/socat:1.8.0.3
+  restart: unless-stopped
+
+services:
+  http:
+    <<: *forward
+    command: TCP-LISTEN:80,fork,reuseaddr TCP:${HAPROXY_IP:-10.96.200.200}:80
+    ports: ["80:80"]
+  https:
+    <<: *forward
+    command: TCP-LISTEN:443,fork,reuseaddr TCP:${HAPROXY_IP:-10.96.200.200}:443
+    ports: ["443:443"]
+  stats:
+    <<: *forward
+    command: TCP-LISTEN:1936,fork,reuseaddr TCP:${HAPROXY_IP:-10.96.200.200}:1936
+    ports: ["1936:1936"]

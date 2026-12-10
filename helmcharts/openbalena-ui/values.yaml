@@ -1,0 +1,120 @@
+# Install into the SAME namespace as the openbalena core chart: it reuses its
+# Secret (openbalena-secrets), the shared /certs volume and the haproxy route
+# admin.<dnsTld> / dashboard.<dnsTld> -> Service "ui".
+
+# -- REQUIRED, must match the core chart (use the same ../values.localdev.yaml / ../values.prod.yaml)
+dnsTld: ""
+haproxyClusterIP: ""
+# Secret of the core chart: openbalena-secrets, or the core chart's existingSecret
+secretName: openbalena-secrets
+# set to the core chart's storage.colocateSharedPods (the ui mounts the shared /certs volume)
+colocateSharedPods: false
+
+# -- exact open-balena-api version of the core chart (images.api tag), with leading "v"
+apiVersion: v52.2.3
+
+# -- user.id that becomes the first global-admin (the superuser created by the API is id 2 on a
+#    fresh database; check with: select id from "user" where username = 'admin').
+#    If unset and no global-admin role exists, every logged-in user is effectively super admin.
+bootstrapUserId: "2"
+
+images:
+  # Dashboard: eFriends fork of ob-community/open-balena-ui (fleet filters, overrides, popups,
+  # public device URL switch, ...), built by https://github.com/efriends-at/open-balena-ui CI.
+  # Upstream alternative: obcommunity/open-balena-ui:<version>. The images are amd64-only; on
+  # Apple Silicon / arm64 build them locally with `make ui-images` (../values.localdev.yaml
+  # switches to those local/* tags).
+  ui: ghcr.io/efriends-at/open-balena-ui:0.10.3
+  postgrest: obcommunity/open-balena-postgrest:0.1.5
+  pullPolicy: IfNotPresent
+  # psql client for the balena_os bootstrap job (any image with psql works)
+  psql: balena/open-balena-db:8.0.34
+
+# Host OS + Supervisor updates (dashboard: Services > BalenaOS), see
+# https://github.com/ob-community/open-balena-ui/blob/main/OS_AND_SUPERVISOR_UPDATES.md
+osUpdates:
+  enabled: true
+  # private bucket in the core chart's MinIO (core values: s3.buckets)
+  metadataBucket: balena-os-metadata
+  # where devices pull Host OS / Supervisor images from. Default: directly from balenaCloud's
+  # public registry (devices need internet access to registry2.balena-cloud.com,
+  # api.balena-cloud.com and registry-data.balena-cloud.com).
+  # Registry host written into synced host OS / Supervisor image locations. Default
+  # registry2.<dnsTld>: devices pull them through openBalena's pull-through cache (core chart
+  # osImageCache), because the Supervisor sends its openBalena credentials to every registry and
+  # balenaCloud's registry rejects them. Set registry2.balena-cloud.com only without that cache.
+  registryHost: ""
+  # UI origin the openBalena API reads device-type metadata from (server side only).
+  # Empty = http://ui.<namespace>.svc.cluster.local (cluster-internal, survives domain changes).
+  metadataUrl: ""
+  # Create the required "balena_os" organization and make bootstrapUserId a member
+  # (openBalena's API cannot create organizations).
+  bootstrapOrganization: true
+
+# -- mirror of the core chart's db.* (external managed PostgreSQL); same values file for both
+#    charts. The password is read from the core chart's Secret (secretName, key DB_PASSWORD).
+db:
+  external:
+    enabled: false
+    host: ""
+    port: 5432
+    name: openbalena
+    user: ""
+    sslmode: disable
+    passwordSecret: {}        # {name, key}: same as the core chart
+
+# -- the ui mounts the core chart's shared volume; mirror storage.existingClaims.shared if used
+storage:
+  existingClaims: {}
+
+# -- mirror of the core chart's contractAllowlist
+contractAllowlist: ""
+
+# -- Public device URL switch + link in the device summary (needs a dashboard image with this
+#    feature, e.g. the efriends-at fork). Same keys as the core chart's devicePublicUrls, so one
+#    shared values file enables both.
+devicePublicUrls:
+  enabled: false
+  tagKey: public-url
+
+# -- Dashboard SSH / terminal to devices (runs through the openBalena tunnel)
+remoteAccess:
+  # The dashboard verifies each device's SSH host key against pinned SHA256 fingerprints and refuses
+  # unpinned devices ("No SSH host-key pin is configured for <uuid>"). Every device has its own key.
+  # Comma-separated "<uuid>=SHA256:...", or a bare "SHA256:..." for all devices. Get one with:
+  #   ssh-keyscan -p 22222 -t ed25519 <device-ip> | ssh-keygen -lf -
+  sshHostKeys: ""
+  # Skip host-key verification for devices without a pin. The connection still only goes through
+  # the authenticated openBalena tunnel (api token + device VPN), but is not protected against a
+  # compromised tunnel/VPN. Practical with many devices.
+  allowUnverifiedHostKeys: false
+  # Container terminals: open bash if the container has it (balenaCloud behaviour), else sh.
+  # The dashboard itself always runs /bin/sh; this patches that command at startup.
+  preferBash: true
+
+# -- Fleet "Add device" (efriends-at dashboard fork): download a balenaOS image preconfigured for a
+#    fleet, or only its config.json. openBalena has no image maker, so the dashboard downloads the
+#    unconfigured base image from balenaCloud (needs internet access to api.balena-cloud.com),
+#    keeps it decompressed in an emptyDir (lost on pod restart) and writes config.json into it
+#    while streaming. A base image is about 1-2 GB.
+deviceImages:
+  maxCachedImages: 2
+  cacheSizeLimit: 5Gi
+  # where base images come from (GET <sourceUrl>/download?deviceType=&version=&fileType=.gz).
+  # Empty = osUpdates catalog default, https://api.balena-cloud.com
+  sourceUrl: ""
+
+# -- extra env for the ui container (see open-balena-ui README)
+extraEnv: []
+
+# -- Pod placement
+nodeSelector: {}
+tolerations: []
+
+# -- Container resources (memory limit = 2x request, see the core chart). "init" = the
+#    wait-for-postgrest init container, "bootstrap" = the balena_os organization job.
+resources:
+  ui:        {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 256Mi}}
+  postgrest: {requests: {cpu: 50m, memory: 160Mi}, limits: {memory: 320Mi}}
+  init:      {requests: {cpu: 10m, memory: 32Mi},  limits: {memory: 64Mi}}
+  bootstrap: {requests: {cpu: 10m, memory: 64Mi},  limits: {memory: 128Mi}}

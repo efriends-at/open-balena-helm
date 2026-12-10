@@ -1,0 +1,12 @@
+openBalena is starting in namespace {{ .Release.Namespace }}.
+First start takes a few minutes (CA bootstrap, 2048-bit DH params, DB migrations).
+
+  kubectl -n {{ .Release.Namespace }} get pods -w
+
+API:        https://api.{{ .Values.dnsTld }}
+Registry:   https://registry2.{{ .Values.dnsTld }}
+Superuser:  {{ include "ob.superuserEmail" . }}
+Password:   kubectl -n {{ .Release.Namespace }} get secret {{ include "ob.secretName" . }} -o jsonpath='{.data.SUPERUSER_PASSWORD}' | base64 -d
+
+Private root CA (needed by balena CLI via NODE_EXTRA_CA_CERTS):
+  kubectl -n {{ .Release.Namespace }} exec deploy/api -- cat /certs/ca-bundle.pem > ca-bundle.pem

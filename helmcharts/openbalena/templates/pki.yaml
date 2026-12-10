@@ -1,0 +1,101 @@
+{{- /* Private CA (cfssl) + balena cert-manager which fills /certs for all other components */ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: balena-ca
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "balena-ca" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "balena-ca" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "balena-ca" "shared" true) | nindent 6 }}
+      containers:
+        - name: balena-ca
+          image: {{ .Values.images.ca }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "balena-ca") | nindent 10 }}
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: ORG_UNIT, value: openBalena}
+          ports:
+            - {name: ca, containerPort: 8888}
+            - {name: ocsp, containerPort: 8889}
+          readinessProbe:
+            exec: {command: [sh, -c, 'curl --silent -I --fail localhost:8888']}
+            periodSeconds: 15
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: pki, mountPath: /pki}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: pki
+          persistentVolumeClaim: {claimName: {{ include "ob.claimName" (dict "root" $ "name" "pki") }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: balena-ca
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "balena-ca" | nindent 4 }}
+  ports:
+    - {name: ca, port: 8888, targetPort: 8888}
+    - {name: ocsp, port: 8889, targetPort: 8889}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cert-manager
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "cert-manager" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "cert-manager" | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Files.Get "files/certs.json" | sha256sum }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "cert-manager" "shared" true) | nindent 6 }}
+      containers:
+        - name: cert-manager
+          image: {{ .Values.images.certManager }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "cert-manager") | nindent 10 }}
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: SUBJECT_ALTERNATE_NAMES, value: "*"}
+            - {name: SSH_KEY_NAMES, value: ","}
+            - {name: CA_HTTP_URL, value: "http://balena-ca:8888"}
+            - {name: org_unit, value: openBalena}
+            {{- if .Values.acme.enabled }}
+            {{- if not (has .Values.acme.provider (list "cloudflare" "gandi")) }}
+            {{- fail "acme.provider must be cloudflare or gandi" }}
+            {{- end }}
+            {{- if not .Values.acme.email }}{{ fail "acme.email is required when acme.enabled" }}{{ end }}
+            {{- if not (or .Values.acme.apiToken .Values.acme.existingSecret) }}{{ fail "acme.apiToken or acme.existingSecret is required when acme.enabled" }}{{ end }}
+            - {name: ACME_EMAIL, value: {{ .Values.acme.email | quote }}}
+            - name: {{ ternary "CLOUDFLARE_API_TOKEN" "GANDI_API_TOKEN" (eq .Values.acme.provider "cloudflare") }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default "openbalena-acme" .Values.acme.existingSecret }}
+                  key: {{ ternary .Values.acme.existingSecretKey "token" (not (empty .Values.acme.existingSecret)) }}
+            {{- end }}
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: letsencrypt, mountPath: /etc/letsencrypt}
+            - {name: config, mountPath: /opt/certs.json, subPath: certs.json}
+            - {name: config, mountPath: /opt/keys.json, subPath: keys.json}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: letsencrypt
+          persistentVolumeClaim: {claimName: {{ include "ob.claimName" (dict "root" $ "name" "cert-manager") }}}
+        - name: config
+          configMap: {name: openbalena-cert-manager}

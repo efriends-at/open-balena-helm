@@ -1,0 +1,63 @@
+{{- if and .Values.osUpdates.enabled .Values.osUpdates.bootstrapOrganization }}
+{{- /*
+open-balena-ui needs an organization with the exact handle "balena_os" (Host OS / Supervisor
+applications live there, e.g. balena_os/aarch64-supervisor) and the admin user as a member.
+open-balena-api exposes no endpoint to create organizations, so this idempotent job writes it
+directly, like the deployment bootstrap upstream recommends.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bootstrap-balena-os-org
+  labels:
+    app.kubernetes.io/part-of: openbalena
+    app.kubernetes.io/component: bootstrap
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  template:
+    spec:
+      {{- include "obui.podScheduling" (dict "root" $ "component" "bootstrap" "shared" false) | nindent 6 }}
+      restartPolicy: OnFailure
+      containers:
+        - name: psql
+          image: {{ .Values.images.psql }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "obui.resources" (dict "root" $ "component" "bootstrap") | nindent 10 }}
+          env:
+            {{- $db := include "obui.db" . | fromJson }}
+            {{- include "obui.dbPasswordEnv" . | nindent 12 }}
+            - {name: PGHOST, value: {{ $db.host | quote }}}
+            - {name: PGPORT, value: {{ $db.port | quote }}}
+            - {name: PGUSER, value: {{ $db.user | quote }}}
+            - {name: PGPASSWORD, value: "$(DB_PASSWORD)"}
+            - {name: PGDATABASE, value: {{ $db.name | quote }}}
+            - {name: PGSSLMODE, value: {{ $db.sslmode | quote }}}
+            - {name: USER_ID, value: {{ .Values.bootstrapUserId | quote }}}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              # wait until the API has migrated the schema and created the user
+              until psql -Atc "select 1 from \"user\" where id = ${USER_ID}" 2>/dev/null | grep -q 1; do
+                echo "waiting for database schema and user ${USER_ID}..."; sleep 5
+              done
+              psql -v ON_ERROR_STOP=1 <<SQL
+              INSERT INTO organization (name, handle)
+                SELECT 'balena_os', 'balena_os'
+                WHERE NOT EXISTS (SELECT 1 FROM organization WHERE handle = 'balena_os');
+              INSERT INTO "organization membership" ("user", "is member of-organization")
+                SELECT ${USER_ID}, o.id FROM organization o
+                WHERE o.handle = 'balena_os'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM "organization membership" m
+                    WHERE m."user" = ${USER_ID} AND m."is member of-organization" = o.id);
+              SELECT o.id, o.handle, count(m.id) AS members
+                FROM organization o LEFT JOIN "organization membership" m ON m."is member of-organization" = o.id
+                WHERE o.handle = 'balena_os' GROUP BY o.id, o.handle;
+              SQL
+{{- end }}

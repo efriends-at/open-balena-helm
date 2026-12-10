@@ -1,0 +1,71 @@
+{{- $dp := .Values.devicePublicUrls | default dict }}
+{{- if $dp.enabled }}
+{{- if not (($dp.apiKeySecret).name) }}{{ fail "devicePublicUrls.apiKeySecret.name is required (a Secret with an admin's api key)" }}{{ end }}
+{{- /*
+Public device URLs: https://devices.<dnsTld>/<uuid>/... -> port 80 of the device through the VPN
+tunnel (see files/device-proxy.js). Only devices with tag <tagKey>=true (or fleet tag) are served;
+openBalena itself has no public URL flag.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbalena-device-proxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+data:
+  device-proxy.js: |
+{{ .Files.Get "files/device-proxy.js" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: device-proxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "ob.selector" "device-proxy" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "device-proxy" | nindent 8 }}
+      annotations:
+        checksum/script: {{ .Files.Get "files/device-proxy.js" | sha256sum }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "device-proxy" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: device-proxy
+          # reuses the api image for node (no extra image)
+          image: {{ .Values.images.api }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "init") | nindent 10 }}
+          command: [node, /app/device-proxy.js]
+          env:
+            - {name: API_URL, value: {{ printf "https://api.%s" .Values.dnsTld | quote }}}
+            - {name: TUNNEL_HOST, value: {{ printf "vpn.%s.svc.cluster.local" .Release.Namespace | quote }}}
+            - {name: TUNNEL_PORT, value: "3128"}
+            - {name: TAG_KEY, value: {{ $dp.tagKey | default "public-url" | quote }}}
+            - {name: NODE_EXTRA_CA_CERTS, value: /certs/ca-bundle.pem}
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: {{ $dp.apiKeySecret.name }}, key: {{ $dp.apiKeySecret.key | default "apiKey" }}}}
+          ports: [{name: http, containerPort: 8092}]
+          readinessProbe:
+            httpGet: {path: /__healthz, port: 8092}
+            periodSeconds: 20
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: script, mountPath: /app, readOnly: true}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: script
+          configMap: {name: openbalena-device-proxy}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: device-proxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "device-proxy" | nindent 4 }}
+  ports: [{name: http, port: 80, targetPort: 8092}]
+{{- end }}

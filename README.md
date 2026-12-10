@@ -1,0 +1,455 @@
+# openBalena on Kubernetes
+
+Helm charts that run a complete, self-hosted [openBalena](https://github.com/balena-io/open-balena) stack on
+Kubernetes, including the community web dashboard
+[open-balena-ui](https://github.com/ob-community/open-balena-ui). The primary target is the Kubernetes cluster that
+ships with **Docker Desktop**, on Apple Silicon (arm64) or x86.
+
+openBalena only ships a docker-compose setup upstream. These charts run the **official, unmodified component images**
+(api, registry, vpn, db, s3, redis, haproxy, private CA). Only the glue that compose and Docker provided is replaced
+with Kubernetes equivalents. [DEVELOPMENT.md](DEVELOPMENT.md) lists every deviation from upstream.
+
+| Component | Version |
+|---|---|
+| openBalena | 5.0.1 (api 52.2.3, vpn 12.4.5, registry 3.1.26, …) |
+| open-balena-ui | 0.10.3 ([eFriends fork](https://github.com/efriends-at/open-balena-ui) of ob-community/open-balena-ui) |
+| open-balena-postgrest | 0.1.5 |
+
+```
+helmcharts/
+  openbalena/      core: api, registry, vpn, db, redis, s3, balena-ca, cert-manager, haproxy
+  openbalena-ui/   dashboard: ui + postgrest (same namespace as the core)
+  edge/            tiny TCP forwarder that exposes 80/443/1936 to the LAN (docker compose)
+  Makefile         `make help`
+```
+
+## Requirements
+
+- Docker Desktop with **Kubernetes enabled**. The Makefile uses the `docker-desktop` context. Override it with
+  `KUBE_CONTEXT=...`.
+- `kubectl`, `helm` (v3 or v4), `git`, `make`
+- [balena CLI](https://github.com/balena-io/balena-cli) to deploy apps and provision devices
+- Ports 80, 443 and 1936 free on the host
+- About 3 GB of free RAM in the Docker VM: the memory requests add up to ~2.7 GB, actual idle use is ~2 GB
+
+## Quick start
+
+```bash
+git clone <this repo> && cd <repo>/helmcharts
+make up          # core chart, LAN forwarder, dashboard images (built locally), dashboard chart
+make showpass    # superuser e-mail + generated password
+```
+
+The first start takes about 3–5 minutes: the CA bootstrap, DH parameters and database migrations run first.
+
+By default the domain is `openbalena.<your-LAN-IP>.nip.io`. [nip.io](https://nip.io) resolves any name that contains
+an IP to that IP, so you need no DNS setup. `make help` shows the domain in use. To choose your own, run
+`make up DNS_TLD=...`.
+
+- API: `https://api.<domain>`
+- Dashboard: `https://admin.<domain>`
+- Registry: `https://registry2.<domain>`
+
+## One-time host setup
+
+Some steps depend on your machine and network. You need them only for the parts you use.
+
+1. **DNS rebinding protection.** Many home and office routers drop DNS answers that point to private IPs, and that
+   breaks nip.io. Check with `dig +short api.<domain>`. If you get no answer, send only `nip.io` to a public resolver
+   (macOS):
+   ```bash
+   sudo mkdir -p /etc/resolver && echo "nameserver 1.1.1.1" | sudo tee /etc/resolver/nip.io
+   ```
+   Devices in your LAN have the same problem. Add a rebind exception for `nip.io` in the router, or set `dnsServers`
+   in the device's `config.json`.
+2. **LAN access (Docker Desktop).** Ports below 1024 are only reachable from other machines if this setting is on:
+   the Docker Desktop setting *"Allow privileged port forwarding to external machines"*. Without it everything
+   still works from the host itself.
+3. **Trust the private CA.** openBalena issues its own certificates.
+   ```bash
+   make ca          # writes root-ca.pem and ca-bundle.pem, prints the macOS keychain command
+   make docker-ca   # lets the Docker daemon push to the registry; restart Docker Desktop once afterwards
+   ```
+   - Browser: trust **`root-ca.pem`**, not the bundle. `make ca` prints the command.
+   - balena CLI: `eval "$(make cli-env)"` sets `NODE_EXTRA_CA_CERTS` and `BALENARC_BALENA_URL`.
+
+## Usage
+
+```bash
+eval "$(make cli-env)"
+make login                                              # balena CLI as superuser
+balena fleet create myfleet --type raspberrypi4-64 --organization admin
+cd my-app && balena deploy admin/myfleet --build        # build locally, push to the openBalena registry
+# provisioning a device (not yet tested with these charts):
+balena os download raspberrypi4-64 -o balena.img
+balena os configure balena.img --fleet admin/myfleet
+```
+
+Then open the dashboard and log in with the credentials from `make showpass`. The superuser becomes the first
+`global-admin`.
+
+Other targets: `make status`, `make edge-down` / `make edge-up`, `make uninstall` (keeps data), `make purge` (deletes
+everything).
+
+## Host OS and Supervisor updates
+
+openBalena itself has no remote Host OS updates; they are still on its roadmap. The dashboard adds them. Under
+**Services → BalenaOS** you sync release metadata from balenaCloud's public catalog. You can then assign a target
+Host OS or Supervisor version to a device, and the device updates itself.
+
+The charts wire this up out of the box (`osUpdates.*` in `openbalena-ui/values.yaml`):
+
+- a private MinIO bucket `balena-os-metadata` for device-type metadata
+- the `balena_os` organization with the superuser as a member, created by a post-install job (openBalena's API cannot
+  create organizations)
+- the dashboard settings `OPEN_BALENA_OS_METADATA_BUCKET`, `OPEN_BALENA_OS_REGISTRY_HOST` and
+  `OPEN_BALENA_OS_METADATA_URL`
+
+**Limit the device types** you sync. The current dashboard aborts the sync on legacy device types whose catalog has
+gaps in its revision history:
+
+```bash
+make install install-ui CONTRACT_ALLOWLIST='hw.device-type/raspberrypi4-64;hw.device-type/generic-amd64;arch.sw/aarch64;arch.sw/amd64;hw.device-family/raspberrypi-broadcom;hw.device-family/generic-x86;hw.device-manufacturer/raspberrypi;hw.device-manufacturer/generic'
+```
+
+The allowlist filters **every** contract type, so besides the device types it must also list what they reference:
+the CPU architecture (`arch.sw/<arch>`), the device family (`hw.device-family/<family>`) and the manufacturer
+(`hw.device-manufacturer/<maker>`). Look these up in the device type's `contract.json` in
+[balena-io/contracts](https://github.com/balena-io/contracts/tree/master/contracts/hw.device-type) (`data.arch`,
+`data.family`) and in the family's contract (`data.manufacturedBy`). If one is missing, the device types are not
+created on a fresh database (`Failed to synchronize <slug>` in the api log).
+
+The allowlist goes to both the API and the dashboard, which is what the dashboard docs require. The Makefile keeps the
+installed value on later runs. The API then offers only these device types (`balena device-type list`). Synced Host OS apps
+appear as `balena_os/<device-type>` fleets for the superuser. Don't deploy to them.
+
+To support this, the API's S3 file-upload handler is **off** (`api.webResourcesS3: false` in the core values). When it
+is on, it rewrites the stored metadata links and the sync fails. Turn it on only if you need file uploads through the
+API (release assets) and do not use OS updates.
+
+Only metadata is synced. The images themselves stay on balenaCloud's public registry, and the charts make devices
+fetch them **through openBalena**:
+
+- **Pull-through cache (`osImageCache`, core chart, default on).** The Supervisor sends its openBalena credentials to
+  every registry, so a direct pull from `registry2.balena-cloud.com` fails with `unauthorized`. The dashboard
+  therefore writes `registry2.<dnsTld>` into synced image locations (`osUpdates.registryHost`, default). haproxy
+  retries a registry `404` once against a second registry in proxy mode, which fetches the image anonymously from
+  balenaCloud and keeps it (same digests). Only pulled images are stored. The cluster needs outbound access to
+  `registry2.balena-cloud.com` and `api.balena-cloud.com`.
+- **`/v6/supervisor_release` (`supervisorReleaseCompat`, default on).** balenaOS' host updater for the Supervisor
+  still asks this legacy endpoint, which openBalena no longer has. A sidecar in the api pod answers it from the
+  device's Supervisor target, so Supervisors switch to new images (including 18 → 19+).
+- **No delta server (`delta.stub`, default on).** haproxy answers `delta.<dnsTld>` with "no delta". Otherwise the host
+  OS updater aborts on the 404 instead of falling back to a regular pull.
+
+The dashboard can only queue Host OS updates for **Supervisor 19+**. For older Supervisors, first set a Supervisor
+target ≥ 19 on the device. See [OS_AND_SUPERVISOR_UPDATES.md](https://github.com/ob-community/open-balena-ui/blob/main/OS_AND_SUPERVISOR_UPDATES.md)
+for the dashboard side.
+
+## Configuration
+
+Defaults for every environment are in [`helmcharts/openbalena/values.yaml`](helmcharts/openbalena/values.yaml) and
+[`helmcharts/openbalena-ui/values.yaml`](helmcharts/openbalena-ui/values.yaml). Environment-specific settings go into one
+file shared by both charts: [`helmcharts/values.localdev.yaml`](helmcharts/values.localdev.yaml) for Docker Desktop
+(used by the Makefile) and `helmcharts/values.prod.yaml` for production (gitignored, see below). The main settings:
+
+- **Domain:** `dnsTld`
+- **Image versions:** `images.*`
+- **Storage sizes and class:** `storage.*`
+- **haproxy exposure:** `haproxy.service.type`
+- **Resources:** `resources.*` in both charts. Every container, including init containers and the bootstrap job, has
+  CPU and memory requests and a memory limit of exactly 2× the request. That satisfies LimitRanges with
+  `maxLimitRequestRatio.memory: 2`. There are no CPU limits. The API runs `api.workers: 2` node.js workers and the VPN
+  runs `vpn.instances: 2` OpenVPN instances. Upstream starts one per **CPU core of the node**, so memory would grow
+  with node size.
+- **Fixed haproxy ClusterIP:** `haproxyClusterIP`. It must lie inside your service CIDR. The default `10.96.200.200`
+  fits Docker Desktop and kubeadm defaults.
+
+Secrets (JWT secret, API keys, S3 keys, superuser password) are **generated at install time** and stored in the
+`openbalena-secrets` Secret. They are kept across upgrades and uninstalls. Nothing secret lives in this repository.
+
+## Deploying to a production cluster
+
+The Makefile targets Docker Desktop (`helmcharts/values.localdev.yaml`). On any other cluster, use `helm` directly
+with your own values file: copy [`helmcharts/values.prod.example.yaml`](helmcharts/values.prod.example.yaml) to
+`helmcharts/values.prod.yaml` (gitignored) or keep it in your own config repo. `dnsTld` and `haproxyClusterIP` are
+required; the charts fail without them.
+
+```yaml
+# values.prod.yaml - shared by both charts
+dnsTld: balena.example.com            # wildcard DNS *.balena.example.com -> the LoadBalancer IP
+haproxyClusterIP: 10.43.200.200       # a FREE IP inside YOUR service CIDR (kubeadm 10.96.0.0/12, k3s 10.43.0.0/16)
+haproxy:
+  service:
+    type: LoadBalancer                # plain L4/TCP: openBalena multiplexes HTTPS + OpenVPN on 443, no HTTP ingress
+contractAllowlist: "hw.device-type/raspberrypi4-64;hw.device-type/generic-amd64;arch.sw/aarch64;arch.sw/amd64;hw.device-family/raspberrypi-broadcom;hw.device-family/generic-x86;hw.device-manufacturer/raspberrypi;hw.device-manufacturer/generic"  # see "Host OS and Supervisor updates"
+
+# shared /certs + /balena volume (mounted by 8 pods), pick ONE:
+storage:
+  sharedAccessMode: ReadWriteMany     # a) RWX storage (NFS, CephFS, Longhorn RWX, ...)
+  sharedStorageClass: nfs
+  # colocateSharedPods: true          # b) keep ReadWriteOnce, schedule those pods onto one node
+# colocateSharedPods: true            #    (b, dashboard chart)
+
+# public certificates (domain at Cloudflare or Gandi), instead of the private CA
+acme:
+  enabled: true
+  email: ops@example.com
+  provider: cloudflare
+  existingSecret: cloudflare-token    # Secret with key "token" (or set existingSecretKey)
+
+# GitOps (Argo CD / Flux): bring your own Secret, see below
+existingSecret: openbalena-secrets
+secretName: openbalena-secrets        # dashboard chart
+
+# optional (resources have sensible defaults, memory limit = 2x request)
+nodeSelector: {kubernetes.io/arch: amd64}
+
+# dashboard images: upstream images are amd64-only; on arm64 nodes push your `make ui-images` builds
+images:
+  ui: ghcr.io/efriends-at/open-balena-ui:0.10.3
+  postgrest: obcommunity/open-balena-postgrest:0.1.5
+apiVersion: v52.2.3                   # dashboard: must equal the core chart's api image tag
+```
+
+```bash
+kubectl create namespace openbalena
+# the vpn pod is privileged and the upstream images run as root: clusters that default to "restricted"
+# reject every pod otherwise (check: kubectl apply --dry-run=server of the rendered pods)
+kubectl label namespace openbalena pod-security.kubernetes.io/enforce=privileged \
+  pod-security.kubernetes.io/warn=privileged pod-security.kubernetes.io/audit=privileged
+helm upgrade --install openbalena    oci://ghcr.io/efriends-at/charts/openbalena    --version <x.y.z> -n openbalena -f values.prod.yaml
+helm upgrade --install openbalena-ui oci://ghcr.io/efriends-at/charts/openbalena-ui --version <x.y.z> -n openbalena -f values.prod.yaml
+```
+
+The charts are published as OCI artifacts on every chart version bump (see [Releases](#releases)). From a checkout,
+use `./helmcharts/openbalena` and `./helmcharts/openbalena-ui` instead.
+
+Both charts ignore the keys of the other chart, so one values file works for both.
+
+**Managed PostgreSQL instead of the bundled database.** This is required on NFS exports with `all_squash`/`root_squash`,
+because Postgres must own its data directory:
+
+```yaml
+db:
+  external:
+    enabled: true
+    host: pg.example.com
+    port: 5432
+    name: openbalena          # any name; the schema inside is always "public" (fixed upstream)
+    user: openbalena          # dedicated user, needs to create tables (the api runs its own migrations)
+    sslmode: require          # TLS without certificate verification (self-signed server certs)
+  poolSize: 20                # connections per api worker (2 workers)
+# password: --set db.external.password=... (URL-safe), key DB_PASSWORD in your existingSecret,
+# or an existing Secret, e.g. one your DB provider created:
+#   db.external.passwordSecret: {name: db-credentials, key: password}
+```
+
+- Use a dedicated database and user. The dashboard's PostgREST connects with that user and gets all of its
+  privileges.
+- Tested against Postgres 18 with a non-superuser that owns its database and TLS from a self-signed cert: migrations,
+  login, fleet, deploy, dashboard bootstrap and OS sync all worked.
+- **PostgreSQL 16 or newer.** On PostgreSQL 15 the first start fails with
+  `functions in index expression must be marked IMMUTABLE`. If you are stuck on 15, set `db.external.pg15Compat: true`.
+  An init container then creates an IMMUTABLE `public.date_trunc(text, timestamptz, text)` wrapper and sets the DB
+  user's `search_path` to `public, pg_catalog`. It runs as the DB user (no superuser needed) and is idempotent. A
+  database left half-initialized by the failed attempt recovers on its own.
+
+**No dynamic StorageClass (static NFS).** The chart can create the PersistentVolumes itself:
+
+```yaml
+storage:
+  sharedAccessMode: ReadWriteMany     # NFS supports RWX
+  nfs:
+    enabled: true
+    server: nfs.example.com
+    basePath: /exports/openbalena     # needs subdirectories shared, db, s3, redis, pki, cert-manager
+```
+
+- PVs are named `<namespace>-<name>`, use reclaim policy `Retain` and are bound to their claims through `volumeName`.
+- If the PVCs already exist (for example created by your hosting provider), let the charts use them instead:
+  `storage.existingClaims: {shared: shared, s3: s3, redis: redis, pki: pki, cert-manager: cert-manager}`. The
+  dashboard chart needs the same `storage.existingClaims.shared`.
+- Postgres and MinIO change the ownership of their data directories as root, so the export needs `no_root_squash`,
+  or set the ownership in advance.
+
+**Single public IP already used by Traefik (e.g. k3s).** Instead of a dedicated LoadBalancer, openBalena can share
+Traefik's 443 entrypoint:
+
+```yaml
+haproxy:
+  service:
+    type: ClusterIP
+  traefikPassthrough:
+    enabled: true             # creates two IngressRouteTCPs on entrypoint "websecure"
+```
+
+- TLS connections for `*.<dnsTld>` are passed through by SNI to openBalena's haproxy, which terminates TLS itself.
+- All **non-TLS** connections on the entrypoint go to openBalena. That is the devices' OpenVPN traffic.
+- Every other hostname stays with Traefik's normal routers. Only one non-TLS catch-all can exist per entrypoint, and
+  openBalena sees Traefik as the client IP.
+- No Traefik configuration change is needed. Verified with the Traefik chart 42.3.0 (Traefik v3.7) defaults: a real
+  OpenVPN client stayed connected for minutes, and the tunnel → VPN → device path for remote SSH worked.
+
+**Secrets.** By default the chart generates all secrets once and keeps them across upgrades through Helm `lookup`.
+GitOps tools render without cluster access, so they would regenerate the secrets on every sync and break the
+installation. For those tools, create the Secret yourself and set `existingSecret`:
+
+```bash
+helmcharts/scripts/generate-secret.sh openbalena-secrets openbalena > secret.yaml   # then encrypt (SOPS / kubeseal)
+```
+
+**Backups.** Back up the PVCs `openbalena-db`, `-s3`, `-pki` and `-shared`. If the private CA in `pki`/`shared` is
+lost, existing devices can no longer connect, even with public ACME certificates, because the VPN and API token
+signing still use the private CA.
+
+**Not covered by the charts:** NetworkPolicies (Postgres uses upstream's fixed `docker`/`docker` credentials), high
+availability (every component runs as a single replica; upstream openBalena is not built for HA either), and
+monitoring.
+
+**Public certificate for the dashboard (`publicTls`).** With the private CA every admin PC must trust
+`root-ca.pem`, for `admin.` and for `api.` (the dashboard calls the api from the browser). If the cluster runs
+cert-manager, `publicTls.enabled: true` requests a certificate for `admin.<dnsTld>` and `api.<dnsTld>` from an
+existing issuer (default `ClusterIssuer/letsencrypt`) and haproxy serves it for those names. All other names keep the
+private CA, and devices keep working (balenaOS trusts public CAs). Renewals are picked up within about two minutes,
+without a restart. For HTTP-01, port 80 of those names must reach the issuer's solver (e.g. Traefik's `web`
+entrypoint), not openBalena.
+
+```yaml
+publicTls:
+  enabled: true
+  issuerRef: {name: letsencrypt, kind: ClusterIssuer}
+haproxy:
+  traefikPassthrough:
+    dashboardSourceRanges: [203.0.113.10/32]   # dashboard only from your VPN; the api stays public
+```
+
+`dashboardSourceRanges` adds a Traefik TCP IP allowlist for `admin.`/`dashboard.`. Traefik must see real client IPs on
+that entrypoint (PROXY protocol from the load balancer).
+
+**Dashboard SSH / terminal.** The dashboard pins device SSH host keys and refuses devices without a pin
+("No SSH host-key pin is configured"). Pin per device with `remoteAccess.sshHostKeys`
+(`<uuid>=SHA256:...,...`), or set `remoteAccess.allowUnverifiedHostKeys: true` to accept unpinned devices. The
+connection still runs only through the authenticated openBalena tunnel. Container terminals open `bash` when the
+container has it, like balenaCloud (`remoteAccess.preferBash`, default `true`; the dashboard itself hardcodes
+`/bin/sh`, the chart patches that command at startup and keeps `sh` if a newer dashboard changes it).
+
+**Public device URLs (`devicePublicUrls`).** openBalena has no public device URL service. The core chart adds a small
+proxy for `https://devices.<dnsTld>/<uuid>/...`. It forwards to port 80 of the device through the VPN tunnel, and only
+for devices with the tag `public-url=true` (`balena tag set public-url true --device <uuid>`, or as fleet tag for all
+devices; a device tag wins). openBalena itself has no public URL flag: `balena device public-url --enable` fails
+there. Using one host name (path instead
+of `<uuid>.devices.<dnsTld>`) means a normal Let's Encrypt certificate works: add `devices` to `publicTls.hosts`.
+`/<uuid>` is stripped before forwarding (`X-Forwarded-Prefix`). For apps with absolute paths, visiting `/<uuid>/`
+sets a cookie that routes later requests without a uuid to the same device. Redirects are rewritten into the prefix,
+and WebSockets pass through. The VPN tunnel needs an api key that may access the devices: create a named key as an
+admin and store it in a Secret:
+
+```bash
+balena api-key generate public-device-urls        # as an admin, against your openBalena
+kubectl -n openbalena create secret generic openbalena-device-proxy --from-literal=apiKey=<key>
+```
+
+```yaml
+devicePublicUrls:
+  enabled: true
+  apiKeySecret: {name: openbalena-device-proxy, key: apiKey}
+publicTls:
+  hosts: [admin, api, devices]
+```
+
+## Migrating devices from balenaCloud
+
+Devices can be moved without reflashing, keeping their UUID. Tested with a Raspberry Pi Zero 2 W on balenaOS 7.4.0 /
+Supervisor 18.2.2.
+
+[`helmcharts/scripts/migrate-device.sh`](helmcharts/scripts/migrate-device.sh) automates the steps below except the
+release deploy (step 2):
+
+```bash
+helmcharts/scripts/login-cloud.sh                    # once, balenaCloud (~/.balena-cloud)
+helmcharts/scripts/login-openbalena.sh <dnsTld>      # once, openBalena (~/.balena-<dnsTld>; CA: --ca or helmcharts/ca-bundle-<dnsTld>.pem)
+# optional, for plain `balena`: login-openbalena.sh <dnsTld> --default (back: login-cloud.sh --default)
+helmcharts/scripts/migrate-device.sh plan    <uuid> --target <dnsTld> --ca <ca>   # read-only
+helmcharts/scripts/migrate-device.sh prepare <uuid> --target <dnsTld> --ca <ca>   # fleet, vars, tags, OS/Supervisor releases
+helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> [--ssh-key ~/.ssh/id_rsa.pub]
+```
+
+`run` backs up config.json and the app's volumes to `/mnt/data/ob-migration` on the device, joins it, rolls back to
+balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the
+volumes into the new fleet's volumes. It then waits until the device is online on openBalena and runs the fleet's
+release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
+alone. The device-side part was tested against a simulated device only.
+
+Steps, in order:
+
+1. Create the fleet on openBalena (same name and device type) and copy fleet variables, configuration variables,
+   service variables and tags. Services can be created before the first deploy, so service variables can be set
+   early.
+2. Deploy a release with `balena deploy <org>/<fleet> --build` (openBalena has no cloud builder; `balena push` only
+   works against balenaCloud).
+3. Register the device with its existing UUID (`balena device register <org>/<fleet> --uuid <uuid> --deviceType
+   <slug>`), copy device variables and tags, and create its config with `balena config generate --device <uuid>`.
+4. **Make every balenaOS and Supervisor release the device reports exist on openBalena.** The api rejects the whole
+   device state report (`PATCH /device/v3/state` -> 401) if it mentions a release it does not know, including the
+   host OS release (`balena_os/<device-type>`) and the Supervisor release (`balena_os/<arch>-supervisor`). In the
+   dashboard: BalenaOS sync with "Only versions in use" creates the host OS releases. Setting the device's Supervisor
+   target to the version it already runs creates the Supervisor release.
+5. **Back up the application's data volumes.** The Supervisor deletes the volumes of the old (balenaCloud) app as soon
+   as it applies the new fleet. Restore them into the new app's volumes afterwards.
+6. **Set the device's Supervisor target to the version it already runs** (dashboard, device page). Devices from
+   balenaCloud run their Supervisor under a `registry2.balena-cloud.com` image name, while openBalena's records point
+   at `registry2.<dnsTld>` (see "Host OS and Supervisor updates"). The api rejects state reports whose image names do
+   not match (401). With a Supervisor target, the host updater (`update-balena-supervisor`, 15 min after boot, then
+   daily) gets the same image under the openBalena name from `/v6/supervisor_release`, pulls only the manifest and
+   restarts the Supervisor with it. Supervisor 19+ services (`core-next`, `service-relay`) keep the old name until they
+   are recreated. Do **not** remove `core-next`: the legacy Supervisor gets its target through it. The recovery is to
+   start the 18.x image again via `supervisor.conf`; it recreates the services and hands over again.
+7. On the device (host OS shell), run `os-config join '<json>'` with the generated config. Add `logsEndpoint` (and keep
+   `vpnEndpoint`), since `os-config` does not replace them. Keep a copy of the old `/mnt/boot/config.json` and,
+   ideally, an SSH key in `os.sshKeys` for LAN access if something goes wrong. Do not reboot right after the join:
+   `update-ca-certificates` must finish first, otherwise `/etc/ssl/certs` stays incomplete and the engine cannot pull.
+
+`api.rootCaOnly` (default `true`) makes generated configs carry only the private root CA in `balenaRootCA`.
+balenaOS' `os-config` trusts only the first certificate there, and upstream's bundle starts with the intermediate CA.
+For configs generated before this option existed, replace `balenaRootCA` with the base64 of `root-ca.pem`.
+
+## Limitations
+
+- Tested on a single node: Docker Desktop on arm64 with Kubernetes 1.36, volumes are `hostpath`. The production
+  options (RWX, co-location, ACME, `existingSecret`) are render-tested only. ACME has not been tested against a real
+  domain.
+- The Postgres credentials are upstream's hardcoded `docker`/`docker` (open-balena-db). The database is only
+  reachable inside the cluster. Do not expose it.
+- The VPN pod runs `privileged` because OpenVPN needs `/dev/net/tun` and iptables.
+- Behind the edge forwarder, all clients appear with the forwarder's IP.
+- There is no cloud builder and no delta updates. As with openBalena itself, you build locally and push with
+  `balena deploy`.
+- The dashboard needs direct database access through PostgREST. That is upstream's design, see
+  [DIRECT_DB_ACCESS.md](https://github.com/ob-community/open-balena-ui/blob/main/DIRECT_DB_ACCESS.md). Keep it
+  cluster-internal.
+- Host OS / Supervisor updates: tested with one device (balenaOS 7.4.0 → 7.4.0+rev10, Supervisor 18.2.2 → 20.0.11).
+  balenaOS' own updater counted parallel retries as failed installs and refused to reboot after a successful install
+  (`install_attempts` in core-next's state); a manual reboot finished it.
+- Verified end-to-end with one physical device migrated from balenaCloud (VPN, state reports, release download and
+  start, device variables). Freshly provisioned images have not been tested yet.
+
+## Releases
+
+Each chart is versioned by `version` in its `Chart.yaml`. A push to `main` that raises it publishes the chart to
+`oci://ghcr.io/efriends-at/charts/<chart>:<version>` and tags the commit `<chart>-<version>`; versions that already
+exist are skipped. Pull requests run `helm lint` and render both charts.
+
+## License
+
+This repository is licensed under the [GNU Affero General Public License v3.0](LICENSE), the same license as
+openBalena itself.
+
+## Credits & licenses
+
+- [openBalena](https://github.com/balena-io/open-balena) by balena.io, AGPL-3.0.
+  [`helmcharts/openbalena/files/`](helmcharts/openbalena/files) contains `haproxy.cfg` and `certs.json` adapted from
+  that repository.
+- [open-balena-ui](https://github.com/ob-community/open-balena-ui) and
+  [open-balena-postgrest](https://github.com/ob-community/open-balena-postgrest) by the ob-community, MIT. They are
+  cloned and built locally by `make ui-images`, not vendored.

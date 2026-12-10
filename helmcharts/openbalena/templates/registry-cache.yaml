@@ -1,0 +1,59 @@
+{{- if ne (toString (.Values.osImageCache).enabled) "false" }}
+{{- /*
+Pull-through cache for balenaCloud's public registry (host OS / Supervisor images of the
+balena_os apps). Same image as the registry, in upstream's proxy mode (REGISTRY2_PROXY_ENABLED,
+which drops token auth). Only reached through haproxy's 404 retry on registry-backend.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry-cache
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "registry-cache" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "registry-cache" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "registry-cache" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: registry
+          image: {{ .Values.images.registry }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "registry") | nindent 10 }}
+          envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: COMMON_REGION, value: open-balena}
+            - {name: HOSTS_CONFIG, value: "REGISTRY2_HOST:registry2,REGISTRY2_TOKEN_AUTH_ISSUER:api,REGISTRY2_TOKEN_AUTH_REALM:api"}
+            - {name: REGISTRY2_CACHE_ADDR, value: "redis:6379"}
+            - {name: REGISTRY2_CACHE_DB, value: "2"}
+            - {name: REGISTRY2_CACHE_ENABLED, value: "true"}
+            - {name: REGISTRY2_S3_BUCKET, value: registry-data}
+            - {name: REGISTRY2_S3_FORCEPATHSTYLE, value: "true"}
+            - {name: REGISTRY2_STORAGEPATH, value: /proxy-cache}
+            - {name: REGISTRY2_PROXY_ENABLED, value: "true"}
+            - {name: REGISTRY2_PROXY_REMOTE_URL, value: {{ (.Values.osImageCache).remoteUrl | default "https://registry2.balena-cloud.com" | quote }}}
+            - {name: TOKENS_CONFIG, value: "REGISTRY2_SECRETKEY:hex"}
+          ports: [{name: http, containerPort: 80}]
+          readinessProbe:
+            tcpSocket: {port: 80}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+      volumes: {{- include "ob.sharedVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry-cache
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "registry-cache" | nindent 4 }}
+  ports: [{name: http, port: 80, targetPort: 80}]
+{{- end }}

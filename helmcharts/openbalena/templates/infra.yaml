@@ -1,0 +1,142 @@
+{{- if not (include "ob.dbExternal" .) }}
+{{- /* Stateful backing services: db (Postgres), redis, s3 (MinIO) */ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "db" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "db" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "db" "shared" false) | nindent 6 }}
+      containers:
+        - name: db
+          image: {{ .Values.images.db }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "db") | nindent 10 }}
+          env:
+            # hardcoded upstream in open-balena-db
+            - {name: DB_NAME, value: resin}
+            - {name: DB_USER, value: docker}
+            - {name: DB_PASSWORD, value: docker}
+            # subdirectory so initdb never sees a non-empty mount root (lost+found)
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{name: postgres, containerPort: 5432}]
+          readinessProbe:
+            exec: {command: [sh, -c, 'pg_isready -U docker -d resin']}
+            periodSeconds: 10
+          volumeMounts:
+            # must be EXACTLY the image's VOLUME path: mounting the parent dir lets Docker
+            # create an anonymous volume for /var/lib/postgresql/data -> data lost on restart
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "ob.claimName" (dict "root" $ "name" "db") }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "db" | nindent 4 }}
+  ports: [{name: postgres, port: 5432, targetPort: 5432}]
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "redis" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "redis" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "redis" "shared" false) | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ .Values.images.redis }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "redis") | nindent 10 }}
+          ports: [{name: redis, containerPort: 6379}]
+          readinessProbe:
+            exec: {command: [redis-cli, ping]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "ob.claimName" (dict "root" $ "name" "redis") }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "redis" | nindent 4 }}
+  ports: [{name: redis, port: 6379, targetPort: 6379}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "s3" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "s3" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "s3" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: s3
+          image: {{ .Values.images.s3 }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "s3") | nindent 10 }}
+          envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: BUCKETS, value: {{ join ";" .Values.s3.buckets | quote }}}
+            - {name: HOSTS_CONFIG, value: "REGISTRY2_S3_REGION_ENDPOINT:s3,WEBRESOURCES_S3_HOST:s3"}
+            - {name: TOKENS_CONFIG, value: "REGISTRY2_S3_KEY:hex,REGISTRY2_S3_SECRET:hex,S3_MINIO_ACCESS_KEY:REGISTRY2_S3_KEY,S3_MINIO_SECRET_KEY:REGISTRY2_S3_SECRET,WEBRESOURCES_S3_ACCESS_KEY:REGISTRY2_S3_KEY,WEBRESOURCES_S3_SECRET_KEY:REGISTRY2_S3_SECRET"}
+          ports:
+            - {name: http, containerPort: 80}
+            - {name: console, containerPort: 43697}
+          readinessProbe:
+            exec: {command: [/usr/src/app/docker-hc]}
+            periodSeconds: 20
+            timeoutSeconds: 15
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: data, mountPath: /export}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "ob.claimName" (dict "root" $ "name" "s3") }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "s3" | nindent 4 }}
+  ports:
+    - {name: http, port: 80, targetPort: 80}
+    - {name: console, port: 43697, targetPort: 43697}

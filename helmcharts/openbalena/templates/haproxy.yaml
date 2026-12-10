@@ -1,0 +1,103 @@
+{{- /*
+Single entrypoint, exactly like upstream: port 443 multiplexes HTTPS (SNI/Host routing),
+the tunnel CONNECT proxy and raw OpenVPN (non-TLS). A normal HTTP Ingress cannot do this.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: haproxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "ob.selector" "haproxy" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "haproxy" | nindent 8 }}
+      annotations:
+        checksum/config: {{ tpl (.Files.Get "files/haproxy.cfg") . | sha256sum }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "haproxy" "shared" true) | nindent 6 }}
+      securityContext:
+        sysctls:
+          - {name: net.ipv4.ip_unprivileged_port_start, value: "0"}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: haproxy
+          image: {{ .Values.images.haproxy }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- if (.Values.publicTls).enabled }}
+          # publicTls: serve the publicly trusted certificate (Secret from cert-manager) for its
+          # host names, the private chain for everything else. /certs/public is local (emptyDir).
+          # The PEM is re-assembled every minute (renewals) and haproxy's master gets SIGUSR2 to
+          # reload. Until the Secret exists the private chain is used as a placeholder.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              assemble() {
+                if [ -s /etc/public-tls/tls.crt ] && [ -s /etc/public-tls/tls.key ]; then
+                  cat /etc/public-tls/tls.crt /etc/public-tls/tls.key > /tmp/public.pem
+                else
+                  cat /certs/export/chain.pem > /tmp/public.pem
+                fi
+                if ! cmp -s /tmp/public.pem /certs/public/public.pem; then
+                  echo "publicTls: installing certificate ($(openssl x509 -in /tmp/public.pem -noout -subject -enddate | tr '\n' ' '))"
+                  # root-owned, readable by group haproxy: the emptyDir is sticky (1777) and nodes with
+                  # fs.protected_regular refuse root writes to another user's file there
+                  [ -e /certs/public/public.pem ] && [ "$(stat -c %u /certs/public/public.pem)" != 0 ] && rm -f /certs/public/public.pem
+                  (umask 027 && cat /tmp/public.pem > /certs/public/public.pem)
+                  chgrp haproxy /certs/public/public.pem
+                  # upstream's monitor_certs.sh cannot signal the (root) sudo parent -> reload here
+                  M=$(pgrep -o -x haproxy) && kill -USR2 "$M" && echo "publicTls: reloaded haproxy ($M)"
+                fi
+                rm -f /tmp/public.pem
+              }
+              assemble
+              ( while sleep 60; do assemble; done ) &
+              exec docker-entrypoint.sh /bin/sh -c /start-haproxy
+          {{- end }}
+          {{- include "ob.resources" (dict "root" $ "component" "haproxy") | nindent 10 }}
+          env:
+            - {name: LOGLEVEL, value: {{ .Values.logLevel | quote }}}
+            - {name: CERT_CHAIN_PATH, value: /certs/export/chain.pem}
+            - name: HAPROXY_STATS_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ include "ob.secretName" . }}, key: HAPROXY_STATS_PASSWORD}}
+          ports:
+            - {name: http, containerPort: 80}
+            - {name: https, containerPort: 443}
+            - {name: stats, containerPort: 1936}
+          readinessProbe:
+            tcpSocket: {port: 443}
+            periodSeconds: 10
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: config, mountPath: /usr/local/etc/haproxy/haproxy.cfg, subPath: haproxy.cfg}
+            {{- if (.Values.publicTls).enabled }}
+            - {name: public-pem, mountPath: /certs/public}
+            - {name: public-tls, mountPath: /etc/public-tls, readOnly: true}
+            {{- end }}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: config
+          configMap: {name: openbalena-haproxy}
+        {{- if (.Values.publicTls).enabled }}
+        - name: public-pem
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: public-tls
+          secret: {secretName: {{ .Values.publicTls.secretName | default "openbalena-public-tls" }}, optional: true}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: haproxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.haproxy.service.type }}
+  clusterIP: {{ .Values.haproxyClusterIP }}
+  selector: {{- include "ob.selector" "haproxy" | nindent 4 }}
+  ports:
+    - {name: http, port: {{ .Values.haproxy.service.httpPort }}, targetPort: 80}
+    - {name: https, port: {{ .Values.haproxy.service.httpsPort }}, targetPort: 443}
+    - {name: stats, port: {{ .Values.haproxy.service.statsPort }}, targetPort: 1936}

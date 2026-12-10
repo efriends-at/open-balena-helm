@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbalena-haproxy
+  labels: {{- include "ob.labels" . | nindent 4 }}
+data:
+  haproxy.cfg: |
+{{ tpl (.Files.Get "files/haproxy.cfg") . | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbalena-cert-manager
+  labels: {{- include "ob.labels" . | nindent 4 }}
+data:
+  certs.json: |
+{{ .Files.Get "files/certs.json" | indent 4 }}
+  keys.json: |
+{{ .Files.Get "files/keys.json" | indent 4 }}

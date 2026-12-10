@@ -1,0 +1,279 @@
+{{- /* openBalena application services: api, registry, vpn */ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "api" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "api" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers:
+        {{- include "ob.waitForCerts" . | nindent 8 }}
+        {{- if and (include "ob.dbExternal" .) .Values.db.external.pg15Compat }}
+        - name: pg15-compat
+          image: {{ .Values.images.db }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "init") | nindent 10 }}
+          env:
+            - {name: PGHOST, value: {{ .Values.db.external.host | quote }}}
+            - {name: PGPORT, value: {{ .Values.db.external.port | default 5432 | quote }}}
+            - {name: PGUSER, value: {{ .Values.db.external.user | quote }}}
+            - {name: PGDATABASE, value: {{ .Values.db.external.name | quote }}}
+            - {name: PGSSLMODE, value: {{ ternary "require" "disable" (eq (.Values.db.external.sslmode | default "disable") "require") | quote }}}
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {{ include "ob.dbPasswordRef" . }}}
+          command:
+            - psql
+            - -v
+            - ON_ERROR_STOP=1
+            - -c
+            - |
+              CREATE OR REPLACE FUNCTION public.date_trunc(text, timestamptz, text)
+                RETURNS timestamptz LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
+                AS 'SELECT pg_catalog.date_trunc($1, $2, $3)';
+            - -c
+            - ALTER ROLE CURRENT_USER SET search_path = public, pg_catalog;
+        {{- end }}
+      containers:
+        - name: api
+          image: {{ .Values.images.api }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          # upstream's confd template forces NUM_WORKERS empty in production mode (-> one worker per
+          # node CPU core); make it honour the env var, then run the image's normal ENTRYPOINT + CMD
+          command:
+            - /bin/sh
+            - -c
+            - |
+              sed -i 's/^NUM_WORKERS=.*/NUM_WORKERS={{ "{{" }}getenv "NUM_WORKERS"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
+              {{- if and (include "ob.dbExternal" .) .Values.db.external.pg15Compat }}
+              # db.external.pg15Compat: keep the role's search_path (public, pg_catalog)
+              sed -i '/^PG_SCHEMA=/d' /usr/src/app/config/confd/templates/env.tmpl
+              {{- end }}
+              {{- if ne (toString (.Values.api).rootCaOnly) "false" }}
+              # api.rootCaOnly: hand devices only the private ROOT CA as balenaRootCA. Upstream exports
+              # ca-bundle.pem (intermediate first); os-config only trusts the first certificate of
+              # balenaRootCA and then fails to fetch /os/v1/config. Private certs only (not ACME).
+              if [ -z "${ROOT_CA:-}" ] && [ -s /certs/root-ca.pem ] \
+                && readlink -f /certs/export/chain.pem | grep -q /private/; then
+                export ROOT_CA="$(openssl base64 -A < /certs/root-ca.pem)"
+              fi
+              {{- end }}
+              exec /etc/s6-overlay/scripts/s6-init /usr/src/app/entry.sh
+          {{- include "ob.resources" (dict "root" $ "component" "api") | nindent 10 }}
+          envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: SUPERUSER_EMAIL, value: {{ include "ob.superuserEmail" . | quote }}}
+            {{- include "ob.dbEnv" . | nindent 12 }}
+            - {name: HOSTS_CONFIG, value: "API_HOST:api,DB_HOST:db,DELTA_HOST:delta,HOST:api,REDIS_HOST:redis,TOKEN_AUTH_CERT_ISSUER:api,VPN_HOST:cloudlink,REGISTRY2_HOST:registry2"}
+            - {name: TOKENS_CONFIG, value: "API_SERVICE_API_KEY:hex,AUTH_RESINOS_REGISTRY_CODE:hex,COOKIE_SESSION_SECRET:hex,JSON_WEB_TOKEN_SECRET:hex,MIXPANEL_TOKEN:hex,SUPERUSER_PASSWORD:hex,TOKEN_AUTH_BUILDER_TOKEN:hex,VPN_GUEST_API_KEY:hex,VPN_SERVICE_API_KEY:hex,API_VPN_SERVICE_API_KEY:API_SERVICE_API_KEY,REGISTRY2_TOKEN:TOKEN_AUTH_BUILDER_TOKEN"}
+            {{- with .Values.api.deviceTypesProxyUrl }}
+            - {name: DEVICE_TYPES_V1_PROXY_URL, value: {{ . | quote }}}
+            {{- end }}
+            - {name: IMAGE_STORAGE_BUCKET, value: resin-production-img-cloudformation}
+            - {name: IMAGE_STORAGE_ENDPOINT, value: "https://s3.amazonaws.com"}
+            - {name: IMAGE_STORAGE_PREFIX, value: images}
+            - {name: JSON_WEB_TOKEN_EXPIRY_MINUTES, value: "10080"}
+            - {name: NUM_WORKERS, value: {{ .Values.api.workers | quote }}}
+            - {name: RATE_LIMIT_FACTOR, value: "1000"}
+            - {name: REDIS_HOST, value: "redis:6379"}
+            - {name: REDIS_IS_CLUSTER, value: "false"}
+            - {name: TOKEN_AUTH_JWT_ALGO, value: ES256}
+            - {name: TRUST_PROXY, value: {{ .Values.trustProxy | quote }}}
+            - {name: VPN_PORT, value: "443"}
+            {{- if .Values.api.webResourcesS3 }}
+            # enables the S3 WebResource handler (file uploads, e.g. release assets).
+            # NOTE: it rewrites every WebResource href to a presigned S3 URL, which breaks the
+            # dashboard's Host OS update metadata (see values.yaml api.webResourcesS3).
+            - {name: WEBRESOURCES_S3_BUCKET, value: web-resources}
+            - {name: WEBRESOURCES_S3_REGION, value: us-east-1}
+            {{- end }}
+            {{- with .Values.contractAllowlist }}
+            - {name: CONTRACT_ALLOWLIST, value: {{ . | quote }}}
+            {{- end }}
+          ports: [{name: http, containerPort: 80}]
+          readinessProbe:
+            exec: {command: [/usr/src/app/docker-hc]}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 15
+          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+        {{- if ne (toString (.Values.supervisorReleaseCompat).enabled) "false" }}
+        # supervisorReleaseCompat: answers GET /v{N}/supervisor_release?$filter=should_manage__device/
+        # any(d:d/uuid eq '<uuid>') (balenaOS' update-balena-supervisor) from the device's
+        # should_be_managed_by release, queried with the device's own api key. Reuses the api image (node).
+        - name: supervisor-release-compat
+          image: {{ .Values.images.api }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "init") | nindent 10 }}
+          command: [node, -e]
+          args:
+            - |
+              const http = require("http");
+              const API = process.env.API_URL;
+              const select = "$select=id&$expand=should_be_managed_by__release($select=raw_version;$expand=release_image($select=id;$expand=image($select=is_stored_at__image_location,content_hash;$expand=is_a_build_of__service($select=service_name))))";
+              http.createServer(async (req, res) => {
+                const send = (code, body) => { res.writeHead(code, {"content-type": "application/json"}); res.end(JSON.stringify(body)); };
+                try {
+                  const u = new URL(req.url, "http://compat");
+                  if (u.pathname === "/healthz") return send(200, {ok: true});
+                  if (req.method !== "GET" || !/^\/v[0-9]+\/supervisor_release$/.test(u.pathname)) return send(404, {});
+                  const m = (u.searchParams.get("$filter") || "").match(/uuid eq '([0-9a-f]{7,62})'/);
+                  if (!m) return send(200, {d: []});
+                  const r = await fetch(`${API}/v7/device?$filter=uuid%20eq%20'${m[1]}'&${select}`, {redirect: "manual", headers: {authorization: req.headers.authorization || ""}});
+                  if (r.status !== 200) return send(r.status, {});
+                  const rel = (await r.json()).d?.[0]?.should_be_managed_by__release?.[0];
+                  const imgs = (rel?.release_image || []).map((ri) => ri.image?.[0]).filter(Boolean);
+                  const core = imgs.find((i) => i.is_a_build_of__service?.[0]?.service_name === "core") || (imgs.length === 1 ? imgs[0] : undefined);
+                  if (!rel || !core) return send(200, {d: []});
+                  const image_name = core.content_hash ? `${core.is_stored_at__image_location}@${core.content_hash}` : core.is_stored_at__image_location;
+                  console.log(`supervisor_release ${m[1]} -> ${rel.raw_version} ${image_name}`);
+                  send(200, {d: [{supervisor_version: rel.raw_version, image_name}]});
+                } catch (e) { console.error(e); send(500, {}); }
+              }).listen(8091, () => console.log("supervisor_release compat listening on :8091"));
+          env:
+            # through haproxy like devices (the api redirects plain http from untrusted proxies)
+            - {name: API_URL, value: {{ printf "https://api.%s" .Values.dnsTld | quote }}}
+            - {name: NODE_EXTRA_CA_CERTS, value: /certs/ca-bundle.pem}
+          ports: [{name: compat, containerPort: 8091}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8091}
+            periodSeconds: 20
+          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+        {{- end }}
+      volumes: {{- include "ob.sharedVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "api" | nindent 4 }}
+  ports:
+    - {name: http, port: 80, targetPort: 80}
+    {{- if ne (toString (.Values.supervisorReleaseCompat).enabled) "false" }}
+    - {name: compat, port: 8091, targetPort: 8091}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "registry" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "registry" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "registry" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: registry
+          image: {{ .Values.images.registry }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "registry") | nindent 10 }}
+          envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: COMMON_REGION, value: open-balena}
+            - {name: HOSTS_CONFIG, value: "REGISTRY2_HOST:registry2,REGISTRY2_TOKEN_AUTH_ISSUER:api,REGISTRY2_TOKEN_AUTH_REALM:api"}
+            - {name: REGISTRY2_CACHE_ADDR, value: "redis:6379"}
+            - {name: REGISTRY2_CACHE_DB, value: "1"}
+            - {name: REGISTRY2_CACHE_ENABLED, value: "true"}
+            - {name: REGISTRY2_S3_BUCKET, value: registry-data}
+            - {name: REGISTRY2_S3_FORCEPATHSTYLE, value: "true"}
+            - {name: REGISTRY2_STORAGEPATH, value: /data}
+            - {name: TOKENS_CONFIG, value: "REGISTRY2_SECRETKEY:hex"}
+          ports: [{name: http, containerPort: 80}]
+          readinessProbe:
+            exec: {command: [/usr/src/app/docker-hc]}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 15
+          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+      volumes: {{- include "ob.sharedVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "registry" | nindent 4 }}
+  ports: [{name: http, port: 80, targetPort: 80}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vpn
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "ob.selector" "vpn" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "vpn" | nindent 8 }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "vpn" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: vpn
+          image: {{ .Values.images.vpn }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "vpn") | nindent 10 }}
+          securityContext:
+            {{- if .Values.vpn.privileged }}
+            privileged: true
+            {{- else }}
+            capabilities: {add: [NET_ADMIN, SYS_ADMIN, SYS_RESOURCE, MKNOD]}
+            {{- end }}
+          envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
+          env:
+            {{- include "ob.commonEnv" . | nindent 12 }}
+            - {name: HOSTS_CONFIG, value: "VPN_HOST:cloudlink"}
+            # upstream relies on the api having written API_HOST to /balena/<tld>.env first
+            # (start-order race); set it explicitly instead
+            - {name: API_HOST, value: {{ printf "api.%s" .Values.dnsTld | quote }}}
+            - {name: TOKENS_CONFIG, value: ","}
+            - {name: VPN_HAPROXY_USEPROXYPROTOCOL, value: "true"}
+            - {name: VPN_PORT, value: "443"}
+            - {name: VPN_SERVICE_REGISTER_INTERFACE, value: eth0}
+            - {name: VPN_INSTANCE_COUNT, value: {{ .Values.vpn.instances | quote }}}
+          ports:
+            - {name: openvpn, containerPort: 443}
+            - {name: tunnel, containerPort: 3128}
+          readinessProbe:
+            exec: {command: [/usr/src/app/docker-hc]}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 15
+          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+      volumes: {{- include "ob.sharedVolume" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vpn
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "ob.selector" "vpn" | nindent 4 }}
+  ports:
+    - {name: openvpn, port: 443, targetPort: 443}
+    - {name: tunnel, port: 3128, targetPort: 3128}

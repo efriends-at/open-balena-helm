@@ -1,0 +1,262 @@
+# Environment-specific settings live in ../values.localdev.yaml (Docker Desktop, used by the
+# Makefile) and ../values.prod.yaml (your production cluster, gitignored; template:
+# ../values.prod.example.yaml). Both files are shared by this chart and openbalena-ui.
+
+# -- REQUIRED. Base domain. All services live on subdomains of it:
+#    api., registry2., s3., cloudlink., tunnel., ca., ocsp., minio., admin., devices.
+dnsTld: ""
+
+# -- Superuser created on first API start. Password is generated (see NOTES / `make showpass`).
+superuserEmail: ""   # defaults to admin@<dnsTld>
+
+logLevel: info
+
+# -- Fixed ClusterIP for the haproxy Service. In-cluster components resolve the
+#    public hostnames (api.<tld>, s3.<tld>, ...) to this IP via hostAliases, replacing
+#    the docker-socket based "haproxy-sidecar" of the upstream docker-compose setup.
+#    REQUIRED: a free IP inside the cluster's service CIDR (`kubectl get svc kubernetes` shows
+#    the CIDR's first address; docker-desktop: 10.96.0.0/12).
+haproxyClusterIP: ""
+
+# -- Proxy ranges the API trusts for X-Forwarded-For (pod network etc.)
+trustProxy: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+# -- Use a Secret you manage yourself (SOPS, Sealed Secrets, External Secrets, ...) instead of
+#    the generated one. REQUIRED for GitOps tools that render without cluster access (Argo CD,
+#    Flux): there Helm's `lookup` returns nothing and the generated secrets would change on every
+#    sync, breaking the installation. Create it with ../scripts/generate-secret.sh.
+#    The openbalena-ui chart must then get the same name (its `secretName`).
+existingSecret: ""
+
+# -- Database. Default: the bundled open-balena-db (Postgres 18) pod with upstream's fixed
+#    docker/docker credentials. Set external.enabled to use a managed PostgreSQL instead
+#    (required on NFS with all_squash/root_squash: Postgres must own its data directory).
+#    The database must exist and the user must be allowed to create tables in its "public"
+#    schema (the api runs its own migrations; the schema name is fixed to public upstream).
+#    Use a DEDICATED database + user: PostgREST (dashboard) gets that user's full privileges.
+db:
+  external:
+    enabled: false
+    host: ""
+    port: 5432
+    name: openbalena
+    user: ""
+    # Password: stored as DB_PASSWORD in the chart Secret (or provide DB_PASSWORD in your
+    # existingSecret). Must be URL-safe (letters, digits, - _ . ~): it is embedded in
+    # connection URLs.
+    password: ""
+    # ... or read it from an existing Secret (e.g. one provided by your DB provider)
+    passwordSecret: {}
+    #  name: db-credentials
+    #  key: password
+    # disable | require (TLS, certificate NOT verified - e.g. self-signed server certs)
+    sslmode: disable
+    # PostgreSQL 15 only (16+ needs nothing): the api indexes DATE_TRUNC(unit, timestamptz, 'UTC'),
+    # which PG15 does not mark IMMUTABLE. When true, an init container creates an IMMUTABLE
+    # public.date_trunc wrapper + sets the DB user's search_path to "public, pg_catalog", and the
+    # api stops forcing search_path=public. Runs as the DB user (owner of schema public), idempotent.
+    pg15Compat: false
+  # connections per api worker (upstream default 60 is a lot for a managed DB plan)
+  poolSize: 20
+
+# -- Optional externally supplied secret values (ignored with existingSecret). Anything left
+#    empty is generated once and kept across `helm upgrade` (looked up from the existing Secret).
+secrets: {}
+#  SUPERUSER_PASSWORD: ""
+
+# -- Public TLS certificates from Let's Encrypt via DNS-01 (balena cert-manager / certbot).
+#    Needs a public domain hosted at Cloudflare or Gandi. Without it, openBalena's private CA is
+#    used and every browser/CLI must trust it. Internal certs (API token signing, VPN) always
+#    come from the private CA.
+acme:
+  enabled: false
+  email: ""
+  provider: cloudflare        # cloudflare | gandi
+  # API token with DNS edit rights for the zone. Either inline (stored in a chart Secret) ...
+  apiToken: ""
+  # ... or from an existing Secret
+  existingSecret: ""
+  existingSecretKey: token
+
+storage:
+  storageClass: ""          # empty = cluster default
+  shared: 1Gi               # /certs + /balena, shared by most components
+  # The shared volume is mounted by api, registry, vpn, s3, balena-ca, cert-manager, haproxy
+  # (and ui). Single node: ReadWriteOnce is fine. Multi-node: either ReadWriteMany (NFS,
+  # CephFS, Longhorn RWX, ...) via sharedAccessMode/sharedStorageClass, or keep ReadWriteOnce
+  # and set colocateSharedPods (all those pods on one node) or a nodeSelector.
+  sharedAccessMode: ReadWriteOnce
+  sharedStorageClass: ""    # empty = storageClass
+  colocateSharedPods: false
+  # Use PVCs that already exist in the namespace (e.g. created by your hosting provider)
+  # instead of creating them; map volume -> claim name. Volumes: shared (RWX if multi-node),
+  # s3, redis, pki, cert-manager, db (bundled db only). Unlisted volumes are created as usual.
+  existingClaims: {}
+  #  shared: shared
+  #  s3: s3
+  # Clusters without a dynamic StorageClass: the chart creates one NFS PersistentVolume per
+  # claim (<namespace>-<name>, Retain) and binds it via volumeName. Create the directories
+  # <basePath>/{shared,db,s3,redis,pki,cert-manager} on the server first. NFS is RWX, so set
+  # sharedAccessMode: ReadWriteMany. db (Postgres) and s3 (MinIO) chown their data dirs as
+  # root: the export needs no_root_squash (or pre-set ownership).
+  nfs:
+    enabled: false
+    server: ""
+    basePath: ""            # e.g. /persistent-volumes/openbalena
+    mountOptions: []        # e.g. [nfsvers=4.1, hard]
+  db: 5Gi
+  s3: 20Gi
+  redis: 1Gi
+  pki: 100Mi
+  certManager: 100Mi
+
+images:
+  api: balena/open-balena-api:52.2.3
+  registry: balena/open-balena-registry:3.1.26
+  vpn: balena/open-balena-vpn:12.4.5
+  db: balena/open-balena-db:8.0.34
+  s3: balena/open-balena-s3:3.0.83
+  redis: redis:8.10-alpine
+  haproxy: balena/open-balena-haproxy:4.3.19
+  certManager: balena/cert-manager:0.5.5
+  ca: balena/ca-private:0.0.35
+  wait: busybox:1.37
+  pullPolicy: IfNotPresent
+
+haproxy:
+  service:
+    # LoadBalancer (L4, TCP passthrough - no HTTP ingress!), or ClusterIP together with
+    # traefikPassthrough below or another L4 entry (localdev: the ../edge forwarder).
+    type: ClusterIP
+    httpPort: 80
+    httpsPort: 443
+    statsPort: 1936
+  # Share an existing Traefik v3 on its 443 entrypoint instead of a dedicated L4 LoadBalancer
+  # (e.g. a single-IP k3s server). Creates IngressRouteTCPs: SNI passthrough for *.<dnsTld>
+  # and a non-TLS catch-all for OpenVPN. Keep service.type ClusterIP then.
+  # Client IPs seen by openBalena are Traefik's.
+  traefikPassthrough:
+    enabled: false
+    entryPoints: [websecure]
+    # route non-TLS traffic (= OpenVPN) of the entrypoint to openBalena; only one non-TLS
+    # catch-all can exist per entrypoint
+    vpn: true
+    # Restrict the dashboard (admin./dashboard.<dnsTld>) to these client CIDRs, e.g. your VPN's
+    # egress IPs. Traefik must see real client IPs (PROXY protocol on the entrypoint). The api
+    # stays public: devices and the CLI need it.
+    dashboardSourceRanges: []
+
+# -- Host OS / Supervisor images (balena_os apps) are public images on balenaCloud's registry, but
+#    the Supervisor sends the device's openBalena credentials to every registry -> "unauthorized"
+#    there. With the dashboard's OS sync pointing image locations at registry2.<dnsTld>
+#    (openbalena-ui osUpdates.registryHost, default), this pull-through cache serves them: haproxy
+#    retries a registry 404 once against a second registry in proxy mode, which fetches the
+#    image anonymously from remoteUrl and keeps it (digests unchanged). Only pulled images are
+#    stored (S3 bucket registry-data, path /proxy-cache; distribution's cache expiry applies).
+osImageCache:
+  enabled: true
+  remoteUrl: https://registry2.balena-cloud.com
+
+# -- balenaOS' host updater for the Supervisor (update-balena-supervisor) still queries
+#    /v6/supervisor_release, which openBalena's api no longer has (401) - so Supervisors <= 18
+#    never switch to a newer image. A small sidecar in the api pod answers that query from the
+#    device's should_be_managed_by release (using the device's own api key).
+supervisorReleaseCompat:
+  enabled: true
+
+# -- Public device URLs (balenaCloud's <uuid>.balena-devices.com equivalent), path based on one host
+#    so a publicly trusted certificate works: https://devices.<dnsTld>/<uuid>/... -> port 80 of the
+#    device through the VPN tunnel. openBalena has no public-URL flag (`balena device public-url`
+#    fails), so it is switched per device tag <tagKey>=true (`balena tag set public-url true
+#    --device <uuid>`) or fleet tag (device tag wins). Needs an api key that can access the
+#    devices (create a named key as an admin, store it in a Secret). Add "devices" to
+#    publicTls.hosts.
+devicePublicUrls:
+  enabled: false
+  tagKey: public-url
+  apiKeySecret: {}
+  #  name: openbalena-device-proxy
+  #  key: apiKey
+
+# -- openBalena has no delta server. Answer delta.<dnsTld> with "no delta available" (HTTP 200,
+#    empty name) so host OS updates and Supervisor delta downloads fall back to regular pulls
+#    instead of failing on a 404.
+delta:
+  stub: true
+
+# -- Publicly trusted certificate for browser-facing hosts (needs cert-manager on the cluster)
+#    With the private CA, every admin PC must trust root-ca.pem, for the dashboard AND the api
+#    (the dashboard calls the api from the browser). With publicTls, cert-manager issues a
+#    certificate (e.g. Let's Encrypt HTTP-01) for these hosts and haproxy serves it by SNI; all
+#    other hosts keep the private CA. HTTP-01 needs port 80 of these names to reach the issuer's
+#    solver (e.g. Traefik's web entrypoint), not openBalena's haproxy.
+publicTls:
+  enabled: false
+  hosts: [admin, api]           # prefixes of <dnsTld>
+  issuerRef:
+    name: letsencrypt
+    kind: ClusterIssuer
+  secretName: openbalena-public-tls
+  certificate:
+    enabled: true               # false = bring your own Secret (tls.crt/tls.key) under secretName
+
+vpn:
+  # OpenVPN needs NET_ADMIN, /dev/net/tun and iptables -> simplest is privileged
+  privileged: true
+  # OpenVPN instances (each with its own node.js helper, ~140Mi). Upstream default = number of
+  # CPU cores of the NODE, so memory would grow with node size. One instance serves many devices.
+  instances: 2
+
+api:
+  # Give devices only the private root CA as balenaRootCA (in generated config.json files and
+  # images). Upstream hands out ca-bundle.pem with the intermediate CA first, and balenaOS'
+  # os-config trusts only the first certificate -> "unable to get issuer certificate" when it
+  # fetches /os/v1/config (VPN config) on boot/join. No effect with ACME (public) certificates.
+  rootCaOnly: true
+  # openBalena v5: the device type list (/device-types/v1) comes from this URL instead of the
+  # S3 bucket balena stops updating in 2027 (new balenaOS releases, config.json). The api pods
+  # need outbound HTTPS to it. Custom device types / air-gapped: serve your own list here, see
+  # https://github.com/balena-io/open-balena/blob/master/docs/migrating-to-v5.md
+  deviceTypesProxyUrl: https://api.balena-cloud.com/device-types/v1
+  # Upstream enables the API's S3 WebResource handler (WEBRESOURCES_S3_*), needed for file
+  # uploads through the API (e.g. release assets). That handler rewrites every stored
+  # WebResource href to a presigned S3 URL, which breaks the dashboard's Host OS update
+  # metadata (sync fails with "failed OData read-back"). Off by default here; turn it on if you
+  # need API file uploads and do not use dashboard OS updates.
+  webResourcesS3: false
+  # node.js cluster workers (~220Mi each + primary). Upstream defaults to the number of CPU cores
+  # of the NODE: its confd template blanks NUM_WORKERS in production mode, so the chart patches
+  # that template line at container start.
+  workers: 2
+
+s3:
+  # Buckets created (private) on start. balena-os-metadata is used by the dashboard
+  # (openbalena-ui) for Host OS update metadata; harmless if the dashboard is not installed.
+  buckets: [registry-data, web-resources, balena-os-metadata]
+
+# -- Optional semicolon-separated contract allowlist (e.g. "hw.device-type/raspberrypi4-64").
+#    Empty = all device types. Must be mirrored in openbalena-ui (contractAllowlist).
+#    Filters EVERY contract type: also list each device type's arch.sw/<arch>,
+#    hw.device-family/<family> and hw.device-manufacturer/<maker>, otherwise device types
+#    fail to sync on a fresh database (see README).
+contractAllowlist: ""
+
+# -- Pod placement for all components (e.g. pin everything to one node)
+nodeSelector: {}
+tolerations: []
+
+# -- Container resources per component. Defaults are sized from measurements (idle + startup
+#    peak, api with 2 workers / vpn with 2 instances) and keep memory limit = 2x request, which
+#    satisfies LimitRanges with maxLimitRequestRatio.memory <= 2. No CPU limits (throttling).
+#    "init" applies to the wait-for-* init containers. Set a component to {} to omit it.
+resources:
+  api:          {requests: {cpu: 200m, memory: 768Mi}, limits: {memory: 1536Mi}}
+  vpn:          {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 1Gi}}
+  registry:     {requests: {cpu: 50m,  memory: 96Mi},  limits: {memory: 192Mi}}
+  db:           {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
+  redis:        {requests: {cpu: 20m,  memory: 64Mi},  limits: {memory: 128Mi}}
+  s3:           {requests: {cpu: 50m,  memory: 384Mi}, limits: {memory: 768Mi}}
+  haproxy:      {requests: {cpu: 50m,  memory: 128Mi}, limits: {memory: 256Mi}}
+  cert-manager: {requests: {cpu: 10m,  memory: 96Mi},  limits: {memory: 192Mi}}
+  balena-ca:    {requests: {cpu: 10m,  memory: 64Mi},  limits: {memory: 128Mi}}
+  init:         {requests: {cpu: 10m,  memory: 32Mi},  limits: {memory: 64Mi}}

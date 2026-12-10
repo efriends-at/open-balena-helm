@@ -1,0 +1,21 @@
+# Local development on Docker Desktop's Kubernetes (used by the Makefile for both charts:
+# helm ... -f values.localdev.yaml). The Makefile overrides dnsTld with
+# openbalena.<LAN-IP>.nip.io so devices in the LAN can reach it.
+
+# nip.io resolves the embedded IP; 127.0.0.1 = this machine only
+dnsTld: openbalena.127.0.0.1.nip.io
+
+# docker-desktop's service CIDR is 10.96.0.0/12
+haproxyClusterIP: 10.96.200.200
+
+# Docker Desktop publishes LoadBalancer services on localhost only, so the haproxy Service stays
+# ClusterIP and ../edge/compose.yaml forwards 80/443/1936 from the host (make edge-up).
+haproxy:
+  service:
+    type: ClusterIP
+
+# --- dashboard chart (openbalena-ui) ---
+# upstream images are amd64-only: build arm64 ones with `make ui-images`
+images:
+  ui: local/open-balena-ui:0.10.0
+  postgrest: local/open-balena-postgrest:0.1.5

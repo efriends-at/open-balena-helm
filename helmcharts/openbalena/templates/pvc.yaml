@@ -1,0 +1,65 @@
+{{- $root := . -}}
+{{- $nfs := .Values.storage.nfs | default dict -}}
+{{- if and $nfs.enabled (not (and $nfs.server $nfs.basePath)) }}
+{{- fail "storage.nfs.server and storage.nfs.basePath are required when storage.nfs.enabled" }}
+{{- end }}
+{{- $volumes := dict "shared" .Values.storage.shared "s3" .Values.storage.s3 "redis" .Values.storage.redis "pki" .Values.storage.pki "cert-manager" .Values.storage.certManager }}
+{{- if not (include "ob.dbExternal" .) }}{{ $_ := set $volumes "db" .Values.storage.db }}{{ end }}
+{{- range $name, $_ := (($root.Values.storage).existingClaims | default dict) }}{{ $_ := unset $volumes $name }}{{ end }}
+{{- range $name, $size := $volumes }}
+{{- $accessMode := ternary $root.Values.storage.sharedAccessMode "ReadWriteOnce" (eq $name "shared") }}
+{{- if $nfs.enabled }}
+---
+# Statically provisioned NFS volume (clusters without a dynamic StorageClass).
+# The directory <basePath>/<name> must exist on the NFS server.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ $root.Release.Namespace }}-{{ $name }}
+  labels: {{- include "ob.labels" $root | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  capacity:
+    storage: {{ $size }}
+  accessModes: [ReadWriteOnce, ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  {{- with $nfs.mountOptions }}
+  mountOptions: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  nfs:
+    server: {{ $nfs.server }}
+    path: {{ printf "%s/%s" (trimSuffix "/" $nfs.basePath) $name }}
+  claimRef:
+    namespace: {{ $root.Release.Namespace }}
+    name: openbalena-{{ $name }}
+{{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openbalena-{{ $name }}
+  labels: {{- include "ob.labels" $root | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  # "shared" is mounted by 7-8 pods: ReadWriteMany on multi-node clusters (NFS is RWX), or
+  # ReadWriteOnce together with storage.colocateSharedPods / nodeSelector
+  accessModes: [{{ $accessMode }}]
+  {{- if $nfs.enabled }}
+  storageClassName: ""
+  volumeName: {{ $root.Release.Namespace }}-{{ $name }}
+  {{- else if eq $name "shared" }}
+  {{- with (default $root.Values.storage.storageClass $root.Values.storage.sharedStorageClass) }}
+  storageClassName: {{ . }}
+  {{- end }}
+  {{- else }}
+  {{- with $root.Values.storage.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $size }}
+{{- end }}

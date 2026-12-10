@@ -1,0 +1,3 @@
+{{- /* Required environment settings - see ../values.localdev.yaml / ../values.prod.example.yaml */ -}}
+{{- if not .Values.dnsTld }}{{ fail "dnsTld is required (e.g. -f values.localdev.yaml or -f values.prod.yaml)" }}{{ end }}
+{{- if not .Values.haproxyClusterIP }}{{ fail "haproxyClusterIP is required: a free IP in the cluster's service CIDR" }}{{ end }}

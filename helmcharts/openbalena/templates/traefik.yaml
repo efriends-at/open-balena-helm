@@ -1,0 +1,77 @@
+{{- if .Values.haproxy.traefikPassthrough.enabled }}
+{{- /*
+Share an existing Traefik (e.g. k3s' bundled one) on port 443 instead of a dedicated
+LoadBalancer IP. openBalena multiplexes on 443:
+  - TLS for *.<dnsTld> (api, registry2, s3, tunnel, ca, ocsp, admin, ...) -> SNI passthrough
+    to haproxy, which terminates TLS itself (private CA or ACME, unchanged)
+  - non-TLS = OpenVPN from devices -> catch-all TCP router to haproxy, which forwards it to
+    the vpn (haproxy only routes non-TLS traffic to the vpn backend)
+All other TLS traffic on the entrypoint keeps going to Traefik's normal HTTP routers.
+*/}}
+{{- $tp := .Values.haproxy.traefikPassthrough }}
+{{- /* defaults also apply with `helm upgrade --reuse-values` from older releases */}}
+{{- $entryPoints := default (list "websecure") $tp.entryPoints }}
+{{- $vpn := ternary true $tp.vpn (kindIs "invalid" $tp.vpn) }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: openbalena-tls-passthrough
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  entryPoints: {{- toYaml $entryPoints | nindent 4 }}
+  routes:
+    - match: HostSNIRegexp(`^.+\.{{ regexQuoteMeta .Values.dnsTld }}$`)
+      services:
+        - name: haproxy
+          port: {{ .Values.haproxy.service.httpsPort }}
+  tls:
+    passthrough: true
+{{- with $tp.dashboardSourceRanges }}
+---
+# Dashboard only from these client IPs (needs the real client IP on the entrypoint, e.g. PROXY
+# protocol from the load balancer). Higher priority than the catch-all SNI route above.
+apiVersion: traefik.io/v1alpha1
+kind: MiddlewareTCP
+metadata:
+  name: openbalena-dashboard-allowlist
+  labels: {{- include "ob.labels" $ | nindent 4 }}
+spec:
+  ipAllowList:
+    sourceRange: {{- toYaml . | nindent 6 }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: openbalena-dashboard
+  labels: {{- include "ob.labels" $ | nindent 4 }}
+spec:
+  entryPoints: {{- toYaml $entryPoints | nindent 4 }}
+  routes:
+    - match: HostSNI(`admin.{{ $.Values.dnsTld }}`) || HostSNI(`dashboard.{{ $.Values.dnsTld }}`)
+      priority: 10000
+      middlewares:
+        - name: openbalena-dashboard-allowlist
+      services:
+        - name: haproxy
+          port: {{ $.Values.haproxy.service.httpsPort }}
+  tls:
+    passthrough: true
+{{- end }}
+{{- if $vpn }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: openbalena-vpn
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  entryPoints: {{- toYaml $entryPoints | nindent 4 }}
+  routes:
+    # HostSNI(`*`) without tls = all NON-TLS connections on the entrypoint (OpenVPN).
+    # Only one such catch-all can exist per entrypoint.
+    - match: HostSNI(`*`)
+      services:
+        - name: haproxy
+          port: {{ .Values.haproxy.service.httpsPort }}
+{{- end }}
+{{- end }}
