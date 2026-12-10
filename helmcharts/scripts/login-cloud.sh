@@ -20,7 +20,7 @@ SEP_DIR=${CLOUD_DATA_DIR:-$HOME/.balena-cloud}
 . "$here/scripts/login-common.sh"
 
 if [ $ENV = 1 ]; then
-  printf 'export BALENARC_DATA_DIRECTORY=%q\nunset BALENARC_BALENA_URL NODE_EXTRA_CA_CERTS\n' "$SEP_DIR"
+  printf 'export BALENARC_DATA_DIRECTORY=%q\nexport BALENARC_BALENA_URL=balena-cloud.com\nunset NODE_EXTRA_CA_CERTS\n' "$SEP_DIR"
   exit 0
 fi
 
@@ -35,8 +35,9 @@ if [ $DEFAULT = 1 ]; then
   echo "Plain \`balena\` now uses balenaCloud again (login in ~/.balena)." >&2
 else
   mkdir -p "$SEP_DIR"
-  export BALENARC_DATA_DIRECTORY=$SEP_DIR
-  unset BALENARC_BALENA_URL
+  # explicit: ~/.balenarc.yml may point plain `balena` at an openBalena (login-openbalena.sh --default)
+  export BALENARC_DATA_DIRECTORY=$SEP_DIR BALENARC_BALENA_URL=balena-cloud.com
+  unset NODE_EXTRA_CA_CERTS
   balena login ${args[@]+"${args[@]}"}
   balena whoami
   echo >&2

@@ -86,7 +86,7 @@ T_TOKEN=$(token "$TARGET_DATA_DIR" "$(dirname "$0")/login-openbalena.sh $TLD${CA
 tbalena() {
   env BALENARC_DATA_DIRECTORY="$TARGET_DATA_DIR" BALENARC_BALENA_URL="$TLD" ${CA:+"NODE_EXTRA_CA_CERTS=$CA"} balena "$@"
 }
-cbalena() { BALENARC_DATA_DIRECTORY=$CLOUD_DATA_DIR balena "$@"; }
+cbalena() { env -u NODE_EXTRA_CA_CERTS BALENARC_DATA_DIRECTORY="$CLOUD_DATA_DIR" BALENARC_BALENA_URL=balena-cloud.com balena "$@"; }
 
 # pine rejects fully encoded query strings: encode only what breaks the URL
 enc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e "s/'/%27/g" -e 's/#/%23/g' -e 's/+/%2B/g'; }
