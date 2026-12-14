@@ -20,6 +20,9 @@
 #   helmcharts/scripts/login-openbalena.sh <dnsTld> [--ca <ca>]
 # Override with CLOUD_DATA_DIR / TARGET_DATA_DIR. CLOUD_API defaults to https://api.balena-cloud.com.
 #
+# Once the device is online on openBalena, `run` sets the device tag MIGRATION_TAG (default
+# migrated-to-openbalena) on balenaCloud to "<UTC time> <dnsTld>".
+#
 # What it cannot do: build/deploy the fleet's release (openBalena has no builder). `prepare` stops and
 # prints the `balena deploy` command if the target fleet has no release yet.
 #
@@ -36,7 +39,7 @@ die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }
 note() { echo "    $*" >&2; }
 
-[ $# -ge 2 ] || { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 2 ] || { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1 UUID=$2; shift 2
 case "$CMD" in plan|prepare|run|status|render) ;; *) die "unknown command $CMD" ;; esac
 [[ "$UUID" =~ ^[0-9a-f]{32}$|^[0-9a-f]{62}$ ]] || die "pass the full device UUID (32 or 62 hex characters)"
@@ -59,6 +62,7 @@ done
 for t in curl jq balena base64; do command -v $t >/dev/null || die "$t is required"; done
 
 CLOUD_API=${CLOUD_API:-https://api.balena-cloud.com}
+MIGRATION_TAG=${MIGRATION_TAG:-migrated-to-openbalena}
 CLOUD_DATA_DIR=${CLOUD_DATA_DIR:-$HOME/.balena-cloud}
 TARGET_DATA_DIR=${TARGET_DATA_DIR:-$HOME/.balena-$TLD}
 T_API=https://api.$TLD
@@ -277,6 +281,22 @@ sync_os() {
   die "BalenaOS sync did not finish in 15 min"
 }
 
+# record the migration on the balenaCloud device (tag), never fatal
+tag_cloud() {
+  local value cur
+  value="$(date -u +%FT%TZ) $TLD"
+  if ( cur=$(get cloud "device_tag?\$filter=device eq $C_DEV_ID and tag_key eq $(q "$MIGRATION_TAG")&\$select=id" | jq -r '.[0].id // empty')
+       if [ -n "$cur" ]; then
+         req cloud PATCH "device_tag($cur)" "$(jq -nc --arg v "$value" '{value: $v}')" >/dev/null
+       else
+         req cloud POST device_tag "$(jq -nc --argjson d "$C_DEV_ID" --arg k "$MIGRATION_TAG" --arg v "$value" '{device: $d, tag_key: $k, value: $v}')" >/dev/null
+       fi ); then
+    note "balenaCloud tag $MIGRATION_TAG=$value"
+  else
+    note "! could not set the balenaCloud tag $MIGRATION_TAG (set it by hand: balena tag set $MIGRATION_TAG '$value' --device $UUID)"
+  fi
+}
+
 # ---------------------------------------------------------------- device side
 gen_config() {
   info "generate device config"
@@ -411,6 +431,7 @@ wait_target() {
     [ "$hb/$rel" != "$last" ] && note "$(date +%T) heartbeat $hb, release $rel" && last="$hb/$rel"
     if [ "$hb" = online ] && [ "$rel" = "$want" ]; then
       info "device is online on openBalena and runs release $want"
+      tag_cloud
       note "volume restore happens on the device right after this; check /mnt/data/ob-migration/status (should end in 'done')"
       note "the balenaCloud record is left as is: delete it once everything works"
       return

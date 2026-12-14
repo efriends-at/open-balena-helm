@@ -424,7 +424,8 @@ helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> 
 balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the
 volumes into the new fleet's volumes. It then waits until the device is online on openBalena and runs the fleet's
 release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
-alone. The device-side part was tested against a simulated device only.
+alone apart from the device tag `migrated-to-openbalena` = `<UTC time> <dnsTld>` (key: `MIGRATION_TAG`), set
+once the device is online on openBalena. The device-side part was tested against a simulated device only.
 
 Steps, in order:
 
