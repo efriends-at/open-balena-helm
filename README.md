@@ -490,6 +490,30 @@ Steps, in order:
 balenaOS' `os-config` trusts only the first certificate there, and upstream's bundle starts with the intermediate CA.
 For configs generated before this option existed, replace `balenaRootCA` with the base64 of `root-ca.pem`.
 
+## Load test
+
+[`helmcharts/scripts/loadtest.sh`](helmcharts/scripts/loadtest.sh) starts simulated devices
+([`images/loadtest-device`](images/loadtest-device), ~4 MiB each). Every device registers with a provisioning key,
+fetches its OpenVPN config from `/os/v1/config` like os-config and keeps a real tunnel, serves a hello-world page on
+port 80 (its public device URL, `devicePublicUrls`) and talks to the API like a Supervisor: target state polls
+with ETag, state reports, log batches. Each log line starts with the device's short UUID.
+
+```bash
+helmcharts/scripts/loadtest.sh prepare --target <dnsTld> --ca <ca>    # fleet "loadtest", tag public-url=true, provisioning key
+helmcharts/scripts/loadtest.sh up 50   --target <dnsTld> --ca <ca>    # Docker on this machine (NET_ADMIN + /dev/net/tun)
+helmcharts/scripts/loadtest.sh logs    --target <dnsTld>              # live log of 20 devices
+helmcharts/scripts/loadtest.sh status  --target <dnsTld> --ca <ca>    # online / on the VPN, per vpn pod
+helmcharts/scripts/loadtest.sh check   --target <dnsTld> --ca <ca>    # GET every public URL: codes + latency
+helmcharts/scripts/loadtest.sh down    --target <dnsTld> --ca <ca>    # containers + ALL devices of the fleet
+helmcharts/scripts/loadtest.sh k8s 1000 --target <dnsTld> --ca <ca> | kubectl --context <other cluster> apply -f -
+```
+
+Intervals default to the Supervisor's (poll 10 min, report 5 min, logs every minute); `POLL_INTERVAL`,
+`REPORT_INTERVAL`, `LOG_INTERVAL`, `LOG_LINES` and `START_JITTER` in the environment of `up`/`k8s` change them. The
+devices report `balenaOS 9.1.2` (`OS_VERSION`): the api refuses a Supervisor version without an OS version. Run
+large tests from a cluster other than the one hosting openBalena; from a single machine, all tunnels share one
+source IP.
+
 ## Limitations
 
 - Tested on a single node: Docker Desktop on arm64 with Kubernetes 1.36, volumes are `hostpath`. The production

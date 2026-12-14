@@ -33,13 +33,16 @@ jobs:
       - name: Delta server tests
         run: node --test images/delta/lib.test.mjs
 
-  delta-image:
+  images:
     needs: lint
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [delta, loadtest-device]   # images/<image> -> ghcr.io/<owner>/open-balena-<image>, tag <image>-<version>
     permissions:
-      contents: write   # tag delta-<version>
-      packages: write   # ghcr.io/<owner>/open-balena-delta
+      contents: write   # tag <image>-<version>
+      packages: write   # ghcr.io/<owner>/open-balena-<image>
     steps:
       - uses: actions/checkout@v4
       - name: Check version
@@ -47,8 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          version=$(cat images/delta/VERSION)
-          image=ghcr.io/$owner/open-balena-delta:$version
+          version=$(cat images/${{ matrix.image }}/VERSION)
+          image=ghcr.io/$owner/open-balena-${{ matrix.image }}:$version
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -71,15 +74,15 @@ jobs:
       - if: steps.v.outputs.build == 'true'
         uses: docker/build-push-action@v6
         with:
-          context: images/delta
+          context: images/${{ matrix.image }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.v.outputs.image }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
       - if: steps.v.outputs.build == 'true'
         run: |
-          git tag "delta-${{ steps.v.outputs.version }}"
-          git push origin "delta-${{ steps.v.outputs.version }}"
+          git tag "${{ matrix.image }}-${{ steps.v.outputs.version }}"
+          git push origin "${{ matrix.image }}-${{ steps.v.outputs.version }}"
           echo "published ${{ steps.v.outputs.image }}" >> "$GITHUB_STEP_SUMMARY"
 
   release:
