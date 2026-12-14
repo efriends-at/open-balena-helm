@@ -24,6 +24,15 @@ Usage: include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true
 {{- end }}
 {{- define "ob.podScheduling" -}}
 {{- $v := .root.Values -}}
+{{- if gt (int (.replicas | default 1)) 1 }}
+# several replicas: spread them over the nodes (soft, so a small cluster still schedules them)
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels: {{- include "ob.selector" .component | nindent 8 }}
+{{- end }}
 {{- with $v.nodeSelector }}
 nodeSelector: {{- toYaml . | nindent 2 }}
 {{- end }}
@@ -42,6 +51,19 @@ affinity:
               operator: In
               values: {{ include "ob.sharedComponents" . }}
 {{- end }}
+{{- end }}
+
+{{/*
+Update strategy. One replica: Recreate (as before). Several: replace one pod at a time without a
+surge pod, so the DB connection budget (replicas x workers x poolSize) is never exceeded and the
+other replicas keep serving. Usage: include "ob.strategy" 2
+*/}}
+{{- define "ob.strategy" -}}
+{{- if gt (int .) 1 -}}
+strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}
+{{- else -}}
+strategy: {type: Recreate}
+{{- end -}}
 {{- end }}
 
 {{- define "ob.resources" -}}

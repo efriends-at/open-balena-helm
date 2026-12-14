@@ -8,7 +8,7 @@ metadata:
   name: haproxy
   labels: {{- include "ob.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.haproxy.replicas | default 1 }}
   selector:
     matchLabels: {{- include "ob.selector" "haproxy" | nindent 6 }}
   template:
@@ -17,7 +17,7 @@ spec:
       annotations:
         checksum/config: {{ tpl (.Files.Get "files/haproxy.cfg") . | sha256sum }}
     spec:
-      {{- include "ob.podScheduling" (dict "root" $ "component" "haproxy" "shared" true) | nindent 6 }}
+      {{- include "ob.podScheduling" (dict "root" $ "component" "haproxy" "shared" true "replicas" .Values.haproxy.replicas) | nindent 6 }}
       securityContext:
         sysctls:
           - {name: net.ipv4.ip_unprivileged_port_start, value: "0"}

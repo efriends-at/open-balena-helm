@@ -1,3 +1,8 @@
 {{- /* Required environment settings - see ../values.localdev.yaml / ../values.prod.example.yaml */ -}}
 {{- if not .Values.dnsTld }}{{ fail "dnsTld is required (e.g. -f values.localdev.yaml or -f values.prod.yaml)" }}{{ end }}
 {{- if not .Values.haproxyClusterIP }}{{ fail "haproxyClusterIP is required: a free IP in the cluster's service CIDR" }}{{ end }}
+{{- with (.Values.db).connectionLimit }}
+{{- $api := mul (int ($.Values.api.replicas | default 1)) (int $.Values.api.workers) (int ($.Values.db.poolSize | default 20)) }}
+{{- $need := add $api (int ($.Values.db.reservedConnections | default 0)) }}
+{{- if gt (int $need) (int .) }}{{ fail (printf "db.connectionLimit %d is too small: api.replicas x api.workers x db.poolSize = %d, plus db.reservedConnections %d = %d. Lower db.poolSize or raise the limit." (int .) (int $api) (int ($.Values.db.reservedConnections | default 0)) (int $need)) }}{{ end }}
+{{- end }}

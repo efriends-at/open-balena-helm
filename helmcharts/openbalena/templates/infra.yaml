@@ -69,6 +69,25 @@ spec:
           image: {{ .Values.images.redis }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           {{- include "ob.resources" (dict "root" $ "component" "redis") | nindent 10 }}
+          {{- $r := .Values.redis | default dict }}
+          args:
+            - redis-server
+            {{- with $r.maxmemory }}
+            # device logs (1000 lines per device, with TTL) are the bulk: evict those instead of
+            # running into the memory limit; keys without TTL (heartbeats, queues) are never evicted
+            - --maxmemory
+            - {{ . | quote }}
+            - --maxmemory-policy
+            - {{ $r.maxmemoryPolicy | default "volatile-lru" | quote }}
+            {{- end }}
+            {{- if eq (toString $r.persistence) "false" }}
+            # no RDB snapshots / AOF: the fork of a large dataset can double its memory, and the
+            # data (logs, caches, heartbeat state) is rebuilt by the api and the devices
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            {{- end }}
           ports: [{name: redis, containerPort: 6379}]
           readinessProbe:
             exec: {command: [redis-cli, ping]}

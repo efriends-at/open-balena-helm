@@ -5,15 +5,15 @@ metadata:
   name: api
   labels: {{- include "ob.labels" . | nindent 4 }}
 spec:
-  replicas: 1
-  strategy: {type: Recreate}
+  replicas: {{ .Values.api.replicas | default 1 }}
+  {{- include "ob.strategy" (.Values.api.replicas | default 1) | nindent 2 }}
   selector:
     matchLabels: {{- include "ob.selector" "api" | nindent 6 }}
   template:
     metadata:
       labels: {{- include "ob.selector" "api" | nindent 8 }}
     spec:
-      {{- include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true) | nindent 6 }}
+      {{- include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true "replicas" .Values.api.replicas) | nindent 6 }}
       {{- include "ob.hostAliases" . | nindent 6 }}
       initContainers:
         {{- include "ob.waitForCerts" . | nindent 8 }}
@@ -222,15 +222,18 @@ metadata:
   name: vpn
   labels: {{- include "ob.labels" . | nindent 4 }}
 spec:
-  replicas: 1
-  strategy: {type: Recreate}
+  replicas: {{ .Values.vpn.replicas | default 1 }}
+  {{- include "ob.strategy" (.Values.vpn.replicas | default 1) | nindent 2 }}
   selector:
     matchLabels: {{- include "ob.selector" "vpn" | nindent 6 }}
   template:
     metadata:
       labels: {{- include "ob.selector" "vpn" | nindent 8 }}
     spec:
-      {{- include "ob.podScheduling" (dict "root" $ "component" "vpn" "shared" true) | nindent 6 }}
+      {{- include "ob.podScheduling" (dict "root" $ "component" "vpn" "shared" true "replicas" .Values.vpn.replicas) | nindent 6 }}
+      # on SIGTERM the vpn drains its clients over DEFAULT_SIGTERM_TIMEOUT (120 s) instead of
+      # dropping all at once; Kubernetes' default 30 s grace period would cut that short
+      terminationGracePeriodSeconds: {{ .Values.vpn.terminationGracePeriodSeconds | default 150 }}
       {{- include "ob.hostAliases" . | nindent 6 }}
       initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
       containers:

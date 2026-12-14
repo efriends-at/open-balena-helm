@@ -359,6 +359,36 @@ publicTls:
   hosts: [admin, api, devices]
 ```
 
+## Many devices (thousands)
+
+The defaults fit a few hundred devices. For more, scale the parts that hold one connection per device:
+
+```yaml
+api:
+  replicas: 2          # stateless; heartbeats, log subscriptions and queues live in redis
+  workers: 3
+db:
+  poolSize: 6          # per api worker: replicas x workers x poolSize connections
+  connectionLimit: 55  # optional: the DB user's limit; rendering fails if the api could exceed it
+vpn:
+  replicas: 2          # tunnels to a device on the other pod are forwarded between the pods
+  instances: 4         # one CPU core per OpenVPN process, roughly 1000 devices each
+haproxy:
+  replicas: 2
+redis:
+  maxmemory: 2gb       # device logs: 1000 lines per device, ~0.3 MB; evicted first when full
+  persistence: false   # no snapshot forks of a large, constantly changing dataset
+resources:             # raise the memory limits to match (redis: maxmemory + ~50 %)
+  api:   {requests: {cpu: 500m, memory: 1Gi},    limits: {cpu: "3", memory: 2Gi}}
+  vpn:   {requests: {cpu: 500m, memory: 1Gi},    limits: {cpu: "4", memory: 2Gi}}
+  redis: {requests: {cpu: 100m, memory: 1536Mi}, limits: {cpu: "1", memory: 3Gi}}
+```
+
+With several replicas, api and vpn are replaced one pod at a time (no surge pod, so the DB connection budget
+holds), and only the devices of the replaced vpn pod reconnect. On SIGTERM the vpn drains its clients over 120 s
+(`vpn.terminationGracePeriodSeconds`, 150) instead of dropping them all at once. The values above are sized for
+about 4000 devices and still need a load test to confirm.
+
 ## Delta updates
 
 openBalena has no delta server: devices download every changed image completely. `delta.server.enabled` adds one

@@ -56,8 +56,15 @@ db:
     # public.date_trunc wrapper + sets the DB user's search_path to "public, pg_catalog", and the
     # api stops forcing search_path=public. Runs as the DB user (owner of schema public), idempotent.
     pg15Compat: false
-  # connections per api worker (upstream default 60 is a lot for a managed DB plan)
+  # connections per api worker (upstream default 60 is a lot for a managed DB plan). The api
+  # opens up to api.replicas x api.workers x poolSize connections.
   poolSize: 20
+  # Optional connection limit of the DB user / database (e.g. a managed plan's per-role limit).
+  # When set, rendering fails if api.replicas x api.workers x poolSize + reservedConnections
+  # exceeds it. reservedConnections: everything else on that user (the dashboard's PostgREST
+  # pool, default 10, plus init containers and ad-hoc psql).
+  connectionLimit: 0
+  reservedConnections: 12
 
 # -- Optional externally supplied secret values (ignored with existingSecret). Anything left
 #    empty is generated once and kept across `helm upgrade` (looked up from the existing Secret).
@@ -125,6 +132,11 @@ images:
   pullPolicy: IfNotPresent
 
 haproxy:
+  # haproxy pods (stateless; the Service keeps its fixed ClusterIP)
+  replicas: 1
+  # global connection cap per pod. Every device holds about two (VPN tunnel + log stream), plus
+  # API requests. Empty = haproxy's own default, derived from the open-files limit.
+  maxconn: 20000
   service:
     # LoadBalancer (L4, TCP passthrough - no HTTP ingress!), or ClusterIP together with
     # traefikPassthrough below or another L4 entry (localdev: the ../edge forwarder).
@@ -211,13 +223,23 @@ publicTls:
     enabled: true               # false = bring your own Secret (tls.crt/tls.key) under secretName
 
 vpn:
+  # vpn pods. Several pods register as separate service instances with the api; a tunnel request
+  # (dashboard SSH, public device URLs) that lands on the wrong pod is forwarded to the pod the
+  # device is connected to. Updates replace one pod at a time, so only its devices reconnect.
+  replicas: 1
+  # seconds Kubernetes waits after SIGTERM; the vpn drains its clients over 120 s
+  terminationGracePeriodSeconds: 150
   # OpenVPN needs NET_ADMIN, /dev/net/tun and iptables -> simplest is privileged
   privileged: true
   # OpenVPN instances (each with its own node.js helper, ~140Mi). Upstream default = number of
-  # CPU cores of the NODE, so memory would grow with node size. One instance serves many devices.
+  # CPU cores of the NODE, so memory would grow with node size. One instance serves many devices,
+  # but each OpenVPN process uses one CPU core: plan roughly 1000 devices per instance.
   instances: 2
 
 api:
+  # api pods. The api keeps no state in the pod (heartbeats, log subscriptions and queues live in
+  # redis, migrations take a DB lock), so pods can be added. Mind the DB connections (db.poolSize).
+  replicas: 1
   # Give devices only the private root CA as balenaRootCA (in generated config.json files and
   # images). Upstream hands out ca-bundle.pem with the intermediate CA first, and balenaOS'
   # os-config trusts only the first certificate -> "unable to get issuer certificate" when it
@@ -238,6 +260,15 @@ api:
   # of the NODE: its confd template blanks NUM_WORKERS in production mode, so the chart patches
   # that template line at container start.
   workers: 2
+
+redis:
+  # Memory cap with eviction of keys that have a TTL (mainly device logs: 1000 lines per device,
+  # roughly 0.3 MB per device). Keep it below resources.redis.limits.memory. Empty = no cap.
+  maxmemory: 96mb
+  maxmemoryPolicy: volatile-lru
+  # false = no RDB snapshots / AOF (recommended for many devices: logs churn constantly, the fork
+  # of a snapshot can double the memory and the redis volume must hold the dump)
+  persistence: true
 
 s3:
   # Buckets created (private) on start. balena-os-metadata is used by the dashboard
