@@ -15,7 +15,8 @@
 #   --no-release-copy     fleets and settings only
 #
 # Per balenaCloud fleet:
-#   - creates the fleet on the target (same name and device type) if it is missing
+#   - creates the fleet on the target (same name and device type) if it is missing. A fleet whose device type the
+#     target does not offer (contractAllowlist) is skipped and listed at the end; that is not an error (exit 0).
 #   - copies every release a device of the fleet runs or is pinned to, the newest release and the fleet's
 #     target release, with crane (same digests, see copy_release in migrate-common.sh). Devices then download
 #     nothing when migrate-device.sh moves them. Releases already on the target are skipped.
@@ -28,7 +29,7 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -ge 1 ] || { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1; shift
 case "$CMD" in plan|sync) ;; *) die "unknown command $CMD" ;; esac
 
@@ -85,7 +86,7 @@ cloud_releases() { # <cloud app id> <target release id>
      | sort_by(.id == $t, .id)' <<<"$devs"
 }
 
-sync_fleet() { # <cloud app json>
+sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device type not offered)
   local app name dt cid ctarget tapp tdt ttarget rels n i r rid commits svc sid tt
   app=$1
   name=$(jq -r .name <<<"$app") dt=$(jq -r .dt <<<"$app") cid=$(jq -r .id <<<"$app")
@@ -97,7 +98,7 @@ sync_fleet() { # <cloud app json>
   ttarget=$(jq -r '.should_be_running__release[0].commit // empty' <<<"${tapp:-null}")
   if [ -z "$T_APP_ID" ]; then
     T_DT_ID=$(get target "device_type?\$select=id&\$filter=slug eq $(q "$dt")" | jq -r '.[0].id // empty')
-    [ -n "$T_DT_ID" ] || { note "! device type $dt not offered by the target (contractAllowlist?), fleet skipped"; return 1; }
+    [ -n "$T_DT_ID" ] || { note "- device type $dt not offered by the target (contractAllowlist), fleet skipped"; return 2; }
     if [ -n "${DRY_RUN:-}" ]; then
       note "+ fleet $ORG/$name (would be created)"
     else
@@ -185,7 +186,7 @@ sync_fleet() { # <cloud app json>
 }
 
 # ---------------------------------------------------------------- main
-failed=()
+failed=() skipped=()
 for ((k = 0; k < $(jq length <<<"$C_APPS"); k++)); do
   a=$(jq -c ".[$k]" <<<"$C_APPS")
   # each fleet in its own subshell: an error in one fleet is reported and the next one runs
@@ -193,9 +194,14 @@ for ((k = 0; k < $(jq length <<<"$C_APPS"); k++)); do
   (set -e; sync_fleet "$a")
   rc=$?
   set -e
-  [ $rc = 0 ] || failed+=("$(jq -r .name <<<"$a")")
+  case $rc in
+    0) ;;
+    2) skipped+=("$(jq -r .name <<<"$a")") ;;
+    *) failed+=("$(jq -r .name <<<"$a")") ;;
+  esac
 done
 echo >&2
+[ ${#skipped[@]} = 0 ] || info "skipped (device type not offered by the target): ${skipped[*]}"
 if [ ${#failed[@]} -gt 0 ]; then
   info "done with errors in: ${failed[*]} (run again to retry)"; exit 1
 fi
