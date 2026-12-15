@@ -13,6 +13,7 @@
 #   --ca <file>        CA bundle for the target (private openBalena CA); system CAs are added
 #   --ssh-key <file>   public key added to os.sshKeys on the device (LAN fallback access)
 #   --overwrite        overwrite variables/tags that already exist on the target with another value
+#   --no-release-copy  do not copy the device's release; the device gets the target fleet's release
 #   --yes              do not ask before touching the device (run)
 #
 # Logins (separate CLI data directories, so both stay logged in):
@@ -23,8 +24,15 @@
 # Once the device is online on openBalena, `run` sets the device tag MIGRATION_TAG (default
 # migrated-to-openbalena) on balenaCloud to "<UTC time> <dnsTld>".
 #
-# What it cannot do: build/deploy the fleet's release (openBalena has no builder). `prepare` stops and
-# prints the `balena deploy` command if the target fleet has no release yet.
+# Release: `prepare` copies the release the device runs on balenaCloud into the target fleet if it is
+# not there yet (same commit; images copied byte for byte with crane, so the manifest digests and image
+# IDs stay the same). The device already has those images: balenaEngine finds them by image ID and
+# downloads nothing, the Supervisor only recreates the containers. The copy never moves the fleet: if the
+# fleet already has a release, its target stays. If the device's release is not the fleet's target, the
+# device is pinned to its release on the target (unpin later: balena device track-fleet <uuid>).
+# Needs crane (brew install crane) and a target registry whose certificate this machine trusts.
+# With --no-release-copy the device gets the fleet's release instead (downloads it); `prepare` then stops
+# and prints the `balena deploy` command if the fleet has none.
 #
 # On the device, `run` (through balenaCloud's SSH):
 #   1. stops the app, copies config.json and every volume of the app to /mnt/data/ob-migration, restarts it
@@ -55,7 +63,7 @@ CMD=$1 UUID=$2; shift 2
 case "$CMD" in plan|prepare|run|status|render) ;; *) die "unknown command $CMD" ;; esac
 [[ "$UUID" =~ ^[0-9a-f]{32}$|^[0-9a-f]{62}$ ]] || die "pass the full device UUID (32 or 62 hex characters)"
 
-TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0
+TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0 COPY_RELEASE=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TLD=$2; shift 2 ;;
@@ -64,6 +72,7 @@ while [ $# -gt 0 ]; do
     --ca) CA=$2; shift 2 ;;
     --ssh-key) SSH_KEY=$2; shift 2 ;;
     --overwrite) OVERWRITE=1; shift ;;
+    --no-release-copy) COPY_RELEASE=0; shift ;;
     --yes) YES=1; shift ;;
     *) die "unknown option $1" ;;
   esac
@@ -130,7 +139,7 @@ get() { req "$1" GET "$2" | jq -c '.d'; }
 # ---------------------------------------------------------------- read balenaCloud
 read_cloud() {
   info "balenaCloud: device $UUID"
-  C_DEV=$(get cloud "device?\$filter=uuid eq $(q "$UUID")&\$select=id,uuid,device_name,os_version,os_variant,supervisor_version,api_heartbeat_state,is_online&\$expand=belongs_to__application(\$select=id,app_name,slug),is_of__device_type(\$select=slug),is_running__release(\$select=commit),is_pinned_on__release(\$select=commit)" | jq -c '.[0] // empty')
+  C_DEV=$(get cloud "device?\$filter=uuid eq $(q "$UUID")&\$select=id,uuid,device_name,os_version,os_variant,supervisor_version,api_heartbeat_state,is_online&\$expand=belongs_to__application(\$select=id,app_name,slug),is_of__device_type(\$select=slug),is_running__release(\$select=id,commit),is_pinned_on__release(\$select=commit)" | jq -c '.[0] // empty')
   [ -n "$C_DEV" ] || die "device $UUID not found on balenaCloud (or no access)"
   C_DEV_ID=$(jq -r .id <<<"$C_DEV")
   C_APP_ID=$(jq -r '.belongs_to__application[0].id' <<<"$C_DEV")
@@ -139,6 +148,8 @@ read_cloud() {
   OS_VERSION=$(jq -r '.os_version // ""' <<<"$C_DEV" | sed 's/^balenaOS //')
   SUP_VERSION=$(jq -r '.supervisor_version // ""' <<<"$C_DEV")
   DEV_NAME=$(jq -r .device_name <<<"$C_DEV")
+  C_RUN_REL_ID=$(jq -r '.is_running__release[0].id // empty' <<<"$C_DEV")
+  C_RUN_COMMIT=$(jq -r '.is_running__release[0].commit // empty' <<<"$C_DEV")
   [ -n "$OS_VERSION" ] && [ -n "$SUP_VERSION" ] || die "device reports no OS/Supervisor version (never online?)"
   FLEET=${FLEET:-$C_APP_NAME}
 
@@ -171,6 +182,21 @@ read_target() {
   T_REL=$(jq -r '.should_be_running__release[0].commit // empty' <<<"${app:-null}")
   T_DEV=$(get target "device?\$filter=uuid eq $(q "$UUID")&\$select=id,api_heartbeat_state,os_version,supervisor_version&\$expand=belongs_to__application(\$select=id,slug),is_running__release(\$select=commit)" | jq -c '.[0] // empty')
   T_DEV_ID=$(jq -r '.id // empty' <<<"${T_DEV:-null}")
+  # the device's balenaCloud release on the target (same commit)
+  T_RUN_REL_ID=""
+  if [ -n "$T_APP_ID" ] && [ -n "$C_RUN_COMMIT" ]; then
+    T_RUN_REL_ID=$(get target "release?\$select=id&\$filter=belongs_to__application eq $T_APP_ID and commit eq $(q "$C_RUN_COMMIT") and status eq 'success'" | jq -r '.[0].id // empty')
+  fi
+}
+
+release_plan() { # one line for summary
+  if [ $COPY_RELEASE = 0 ] || [ -z "$C_RUN_COMMIT" ]; then
+    echo "device gets the fleet's release${C_RUN_COMMIT:+ (no copy of ${C_RUN_COMMIT:0:7})}"
+  elif [ -n "$T_RUN_REL_ID" ]; then
+    echo "${C_RUN_COMMIT:0:7} exists$([ "$C_RUN_COMMIT" = "$T_REL" ] && echo ", fleet's target" || echo ", device will be PINNED to it")"
+  else
+    echo "${C_RUN_COMMIT:0:7} will be copied from balenaCloud$([ -z "$T_REL" ] || [ "$C_RUN_COMMIT" = "$T_REL" ] || echo ", device will be PINNED to it")"
+  fi
 }
 
 summary() {
@@ -183,7 +209,8 @@ summary() {
   To copy       fleet: $(jq length <<<"$C_APP_ENV") env, $(jq length <<<"$C_APP_CFG") config, $(jq length <<<"$C_SVC_ENV") service vars, $(jq length <<<"$C_APP_TAG") tags
                 device: $(jq length <<<"$C_DEV_ENV") env, $(jq length <<<"$C_DEV_CFG") config, $(jq length <<<"$C_DEV_SVC_ENV") service vars, $(jq length <<<"$C_DEV_TAG") tags
   openBalena    fleet $ORG/$FLEET: $([ -n "$T_APP_ID" ] && echo "exists (id $T_APP_ID, $T_APP_DT)" || echo "will be created")
-                release: ${T_REL:-NONE - deploy one first}
+                fleet release: ${T_REL:-none}
+                device release: $(release_plan)
                 device: $([ -n "$T_DEV_ID" ] && echo "registered (id $T_DEV_ID, $(jq -r '.belongs_to__application[0].slug + ", " + .api_heartbeat_state' <<<"$T_DEV"))" || echo "will be registered")
 
 EOF
@@ -226,8 +253,13 @@ prepare() {
   upsert application_config_variable application "$T_APP_ID" name "$C_APP_CFG"
   upsert application_tag application "$T_APP_ID" tag_key "$C_APP_TAG"
 
+  if [ $COPY_RELEASE = 1 ] && [ -n "$C_RUN_COMMIT" ]; then
+    [ -n "$T_RUN_REL_ID" ] && note "= release ${C_RUN_COMMIT:0:7} exists" || copy_release
+    T_REL=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=commit)" | jq -r '.[0].should_be_running__release[0].commit // empty')
+  fi
   [ -n "$T_REL" ] || die "fleet $ORG/$FLEET has no release. Deploy the app first, then run again:
     BALENARC_DATA_DIRECTORY=$TARGET_DATA_DIR BALENARC_BALENA_URL=$TLD ${CA:+NODE_EXTRA_CA_CERTS=$CA }balena deploy $ORG/$FLEET --build"
+  WANT_REL=$T_REL
 
   local svc sid
   for svc in $(jq -r 'map(.service) | unique | .[]' <<<"$C_SVC_ENV"); do
@@ -249,6 +281,11 @@ prepare() {
   upsert device_environment_variable device "$T_DEV_ID" name "$C_DEV_ENV"
   upsert device_config_variable device "$T_DEV_ID" name "$C_DEV_CFG"
   upsert device_tag device "$T_DEV_ID" tag_key "$C_DEV_TAG"
+  if [ -n "$T_RUN_REL_ID" ] && [ "$C_RUN_COMMIT" != "$T_REL" ]; then
+    req target PATCH "device($T_DEV_ID)" "{\"is_pinned_on__release\":$T_RUN_REL_ID}" >/dev/null
+    WANT_REL=$C_RUN_COMMIT
+    note "~ device pinned to its release ${C_RUN_COMMIT:0:7} (fleet: ${T_REL:0:7}); later: balena device track-fleet $UUID"
+  fi
   local si
   for svc in $(jq -r 'map(.service) | unique | .[]' <<<"$C_DEV_SVC_ENV"); do
     sid=$(target_service_id "$svc")
@@ -271,6 +308,66 @@ prepare() {
   info "Supervisor target $SUP_VERSION"
   req ui POST device-supervisor-target "$(jq -nc --argjson d "$T_DEV_ID" --arg v "$SUP_VERSION" '{deviceId: $d, version: $v}')" >/dev/null
   note "= Supervisor target set"
+}
+
+# Copy the device's balenaCloud release into the target fleet, like `balena deploy` creates one
+# (release, services, images), but with the images copied by crane (same digests) instead of built.
+copy_release() {
+  command -v crane >/dev/null || die "crane is required to copy the release (brew install crane); or deploy a release and pass --no-release-copy"
+  local rel imgs n i im svc src hash sid new img_id dst prev me
+  rel=$(get cloud "release($C_RUN_REL_ID)?\$select=commit,composition" | jq -c '.[0]')
+  imgs=$(get cloud "image?\$select=is_stored_at__image_location,content_hash,image_size&\$filter=release_image/any(ri:ri/is_part_of__release eq $C_RUN_REL_ID)&\$expand=is_a_build_of__service(\$select=service_name)" \
+    | jq -c 'map({svc: .is_a_build_of__service[0].service_name, loc: .is_stored_at__image_location, hash: .content_hash, size: .image_size})')
+  n=$(jq length <<<"$imgs")
+  [ "$n" -gt 0 ] || die "release $C_RUN_COMMIT has no images on balenaCloud"
+  jq -e 'all(.[]; .hash != null and .loc != null)' <<<"$imgs" >/dev/null || die "release $C_RUN_COMMIT has images without digest on balenaCloud"
+  info "copy release $C_RUN_COMMIT ($n image(s)) from balenaCloud"
+  prev=$(get target "application($T_APP_ID)?\$select=should_track_latest_release&\$expand=should_be_running__release(\$select=id)" | jq -c '.[0]')
+  me=$(curl -sS -m 60 ${CA_BUNDLE:+--cacert "$CA_BUNDLE"} -H "Authorization: Bearer $T_TOKEN" "$T_API/user/v1/whoami" | jq -r '.id // empty')
+  [ -n "$me" ] || die "could not read the target user (whoami)"
+  T_RUN_REL_ID=$(req target POST release "$(jq -nc --argjson a "$T_APP_ID" --argjson u "$me" --arg c "$C_RUN_COMMIT" --argjson comp "$(jq -c '.composition // {}' <<<"$rel")" --arg t "$(date -u +%FT%TZ)" \
+    '{belongs_to__application: $a, is_created_by__user: $u, commit: $c, composition: $comp, status: "running", source: "local", start_timestamp: $t}')" | jq -r .id)
+  mkdir -p "$WORK/docker"
+  for ((i = 0; i < n; i++)); do
+    im=$(jq -c ".[$i]" <<<"$imgs")
+    svc=$(jq -r .svc <<<"$im") src=$(jq -r .loc <<<"$im") hash=$(jq -r .hash <<<"$im")
+    sid=$(target_service_id "$svc")
+    [ -n "$sid" ] || sid=$(req target POST service "$(jq -nc --argjson a "$T_APP_ID" --arg s "$svc" '{application: $a, service_name: $s}')" | jq -r .id)
+    new=$(req target POST image "$(jq -nc --argjson s "$sid" --arg t "$(date -u +%FT%TZ)" '{is_a_build_of__service: $s, status: "running", start_timestamp: $t}')")
+    img_id=$(jq -r .id <<<"$new") dst=$(jq -r .is_stored_at__image_location <<<"$new")
+    req target POST release_image "{\"image\":$img_id,\"is_part_of__release\":$T_RUN_REL_ID}" >/dev/null
+    # registry tokens of both sides, only for this crane call
+    jq -n --arg sh "${src%%/*}" --arg st "$(regtoken cloud "${src%%/*}" "${src#*/}" pull)" \
+          --arg dh "${dst%%/*}" --arg dt "$(regtoken target "${dst%%/*}" "${dst#*/}" push,pull)" \
+      '{auths: {($sh): {registrytoken: $st}, ($dh): {registrytoken: $dt}}}' >"$WORK/docker/config.json"
+    # crane first tries a cross-repository mount, which cannot work between two registries ("retrying without mount")
+    DOCKER_CONFIG=$WORK/docker crane copy "$src@$hash" "$dst:latest" >"$WORK/crane.log" 2>&1 \
+      || { grep -v 'retrying without mount' "$WORK/crane.log" | tail -5 >&2; die "crane copy of $svc failed"; }
+    [ "$(DOCKER_CONFIG=$WORK/docker crane digest "$dst:latest")" = "$hash" ] || die "$svc: digest on the target differs from $hash"
+    rm -f "$WORK/docker/config.json"
+    req target PATCH "image($img_id)" "$(jq -nc --arg h "$hash" --arg z "$(jq -r .size <<<"$im")" --arg t "$(date -u +%FT%TZ)" \
+      '{status: "success", content_hash: $h, image_size: $z, push_timestamp: $t, end_timestamp: $t, dockerfile: ""}')" >/dev/null
+    note "+ $svc: $hash -> $dst"
+  done
+  req target PATCH "release($T_RUN_REL_ID)" "$(jq -nc --arg t "$(date -u +%FT%TZ)" '{status: "success", end_timestamp: $t}')" >/dev/null
+  note "+ release ${C_RUN_COMMIT:0:7} (id $T_RUN_REL_ID)"
+  # the copy must not move a fleet that already had a release (a fleet tracking latest jumps to it)
+  local was now
+  was=$(jq -r '.should_be_running__release[0].id // empty' <<<"$prev")
+  now=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=id)" | jq -r '.[0].should_be_running__release[0].id // empty')
+  if [ -n "$was" ] && [ "$now" != "$was" ]; then
+    req target PATCH "application($T_APP_ID)" "{\"should_be_running__release\":$was}" >/dev/null
+    req target PATCH "application($T_APP_ID)" "{\"should_track_latest_release\":$(jq .should_track_latest_release <<<"$prev")}" >/dev/null
+    note "= fleet target kept (release id $was)"
+  fi
+}
+
+regtoken() { # <cloud|target> <registry host> <repository> <actions> -> registry bearer token
+  local api tok
+  local -a extra=()
+  case $1 in cloud) api=$CLOUD_API tok=$CLOUD_TOKEN ;; target) api=$T_API tok=$T_TOKEN; [ -n "$CA_BUNDLE" ] && extra+=(--cacert "$CA_BUNDLE") ;; esac
+  curl -sS -m 60 --fail ${extra[@]+"${extra[@]}"} -H "Authorization: Bearer $tok" \
+    "$api/auth/v1/token?service=$2&scope=repository:$3:$4" | jq -r '.token // empty'
 }
 
 sync_os() {
@@ -474,7 +571,7 @@ device_stage() {
 wait_target() {
   info "waiting for the device on openBalena (up to 45 min)"
   local i dev hb rel want last=""
-  want=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=commit)" | jq -r '.[0].should_be_running__release[0].commit')
+  want=$WANT_REL
   for i in $(seq 1 270); do
     dev=$(get target "device($T_DEV_ID)?\$select=api_heartbeat_state,os_version,supervisor_version&\$expand=is_running__release(\$select=commit)" | jq -c '.[0]')
     hb=$(jq -r .api_heartbeat_state <<<"$dev")

@@ -438,15 +438,15 @@ Requirements and limits:
 Devices can be moved without reflashing, keeping their UUID. Tested with a Raspberry Pi Zero 2 W on balenaOS 7.4.0 /
 Supervisor 18.2.2.
 
-[`helmcharts/scripts/migrate-device.sh`](helmcharts/scripts/migrate-device.sh) automates the steps below except the
-release deploy (step 2):
+[`helmcharts/scripts/migrate-device.sh`](helmcharts/scripts/migrate-device.sh) automates the steps below. For step 2
+it copies the release the device runs on balenaCloud (needs [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)):
 
 ```bash
 helmcharts/scripts/login-cloud.sh                    # once, balenaCloud (~/.balena-cloud)
 helmcharts/scripts/login-openbalena.sh <dnsTld>      # once, openBalena (~/.balena-<dnsTld>; CA: --ca or helmcharts/ca-bundle-<dnsTld>.pem)
 # optional, for plain `balena`: login-openbalena.sh <dnsTld> --default (back: login-cloud.sh --default)
 helmcharts/scripts/migrate-device.sh plan    <uuid> --target <dnsTld> --ca <ca>   # read-only
-helmcharts/scripts/migrate-device.sh prepare <uuid> --target <dnsTld> --ca <ca>   # fleet, vars, tags, OS/Supervisor releases
+helmcharts/scripts/migrate-device.sh prepare <uuid> --target <dnsTld> --ca <ca>   # fleet, vars, tags, release copy, OS/Supervisor releases
 helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> [--ssh-key ~/.ssh/id_rsa.pub]
 ```
 
@@ -458,7 +458,7 @@ shows no OS version and Reboot/Restart fail with 502. Before that reboot it remo
 names and the Supervisor's image rows for them (the layers stay): apps with the same uuid and release on both sides,
 such as the Supervisor's own core-next/service-relay from Supervisor 20 on, kept running and were reported under the
 balenaCloud names, and openBalena rejected every state report (401). The script waits until the device is online on openBalena and
-runs the fleet's release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
+runs its release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
 alone apart from the device tag `migrated-to-openbalena` = `<UTC time> <dnsTld>` (key: `MIGRATION_TAG`), set
 once the device is online on openBalena. The device-side part was tested against a simulated device only.
 
@@ -467,8 +467,19 @@ Steps, in order:
 1. Create the fleet on openBalena (same name and device type) and copy fleet variables, configuration variables,
    service variables and tags. Services can be created before the first deploy, so service variables can be set
    early.
-2. Deploy a release with `balena deploy <org>/<fleet> --build` (openBalena has no cloud builder; `balena push` only
-   works against balenaCloud).
+2. **Copy the release the device runs from balenaCloud** instead of building it again. A new build has new layer
+   digests, so every device downloads the whole app again (e.g. 137 MiB compressed per device for a 392 MiB app).
+   `migrate-device.sh` creates the release (same commit), its services and images through the api, as `balena deploy`
+   does, and copies each image with `crane copy registry2.balena-cloud.com/v2/<hash>@<digest>
+   registry2.<dnsTld>/v2/<new hash>` (registry tokens from `/auth/v1/token` of both apis). crane copies manifest and
+   blobs byte for byte, so the digests stay the same. On the device, balenaEngine pulls the new name by digest, finds
+   the image ID (config digest) locally and downloads no layer, even if the device got the image as a delta and has
+   another repo digest for it; the Supervisor only recreates the containers. Tested with a Raspberry Pi Zero 2 W
+   (Supervisor 18.2.2, deltas on): no download, service running 9 s after the Supervisor started on openBalena.
+   The copy never moves a fleet that already has a release: if the device's release is not the fleet's target, the
+   device is pinned to its release (`balena device track-fleet <uuid>` later). Without copying (`--no-release-copy`),
+   deploy with `balena deploy <org>/<fleet> --build` (openBalena has no cloud builder; `balena push` only works
+   against balenaCloud).
 3. Register the device with its existing UUID (`balena device register <org>/<fleet> --uuid <uuid> --deviceType
    <slug>`), copy device variables and tags, and create its config with `balena config generate --device <uuid>`.
 4. **Make every balenaOS and Supervisor release the device reports exist on openBalena.** The api rejects the whole
