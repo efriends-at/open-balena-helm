@@ -508,6 +508,11 @@ helmcharts/scripts/loadtest.sh down    --target <dnsTld> --ca <ca>    # containe
 helmcharts/scripts/loadtest.sh k8s 1000 --target <dnsTld> --ca <ca> | kubectl --context <other cluster> apply -f -
 ```
 
+`k8s` puts 50 devices into one pod (`--per-pod`), each in its own network namespace with its own `eth0`, tunnel
+and port 80, bridged and NATed to the pod's network: a node allows about 110 pods, so 1000 devices are 20 pods
+(requests 100m CPU / 266Mi each). `up --per-pod <k>` does the same with Docker. Such containers run privileged;
+`SIM_SUBNET` (default `10.254`, a /16) must not contain the API's or the DNS server's address.
+
 Intervals default to the Supervisor's (poll 10 min, report 5 min, logs every minute); `POLL_INTERVAL`,
 `REPORT_INTERVAL`, `LOG_INTERVAL`, `LOG_LINES` and `START_JITTER` in the environment of `up`/`k8s` change them. The
 devices report `balenaOS 9.1.2` (`OS_VERSION`): the api refuses a Supervisor version without an OS version. Run

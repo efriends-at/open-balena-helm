@@ -4,12 +4,13 @@
 # API traffic. See README "Load test".
 #
 #   loadtest.sh prepare --target <dnsTld>            fleet "loadtest", fleet tag public-url=true, provisioning key
-#   loadtest.sh up <N>  --target <dnsTld>            start containers until N run here (Docker); ramps up
+#   loadtest.sh up <N>  --target <dnsTld>            start containers until N devices run here (Docker); ramps up
 #   loadtest.sh logs [<n>] --target <dnsTld>         follow the logs of n containers (default 20, 0 = all)
 #   loadtest.sh status  --target <dnsTld>            containers here + devices online / on the VPN (API)
 #   loadtest.sh check   --target <dnsTld>            GET every device's public URL, summary + latency
 #   loadtest.sh down    --target <dnsTld>            remove the containers here and ALL devices of the fleet
 #   loadtest.sh k8s <N> --target <dnsTld> [--namespace <ns>]   print a Secret + Deployment for N devices
+#                                                    (50 devices per pod: a node allows ~110 pods)
 #
 # Options:
 #   --org <handle>       organization (default: the only one besides balena_os)
@@ -18,6 +19,8 @@
 #   --rate <n>           containers started per second by `up` (default 2)
 #   --image <ref>        device image (default: built locally from images/loadtest-device)
 #   --namespace <ns>     namespace for `k8s` (default openbalena-loadtest)
+#   --per-pod <k>        devices per container/pod, each in its own network namespace (privileged);
+#                        default 1 for `up`, 50 for `k8s`
 # Device behaviour (env, passed to the devices): POLL_INTERVAL (600), REPORT_INTERVAL (300),
 # LOG_INTERVAL (60), LOG_LINES (5), START_JITTER (30). Lower them to compress hours of traffic.
 #
@@ -27,7 +30,7 @@ set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }
 
-[ $# -ge 1 ] || { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1; shift
 N=""
 case "$CMD" in
@@ -37,7 +40,7 @@ case "$CMD" in
   *) die "unknown command $CMD" ;;
 esac
 
-TLD="" ORG="" FLEET=loadtest CA="" RATE=2 IMAGE="" NS=openbalena-loadtest
+TLD="" ORG="" FLEET=loadtest CA="" RATE=2 IMAGE="" NS=openbalena-loadtest PER_POD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TLD=$2; shift 2 ;;
@@ -47,10 +50,20 @@ while [ $# -gt 0 ]; do
     --rate) RATE=$2; shift 2 ;;
     --image) IMAGE=$2; shift 2 ;;
     --namespace) NS=$2; shift 2 ;;
+    --per-pod) PER_POD=$2; shift 2 ;;
     *) die "unknown option $1" ;;
   esac
 done
 [ -n "$TLD" ] || die "--target <dnsTld> is required"
+if [ -z "$PER_POD" ]; then
+  PER_POD=1
+  [ "$CMD" = k8s ] && PER_POD=$(( ${N:-1} < 50 ? ${N:-1} : 50 ))
+fi
+[[ "$PER_POD" =~ ^[0-9]+$ ]] && [ "$PER_POD" -ge 1 ] || die "--per-pod must be a positive number"
+PODS=$(( (${N:-0} + PER_POD - 1) / PER_POD ))
+# resources for PER_POD devices (~4 MiB each measured)
+MEM_REQ=$((5 * PER_POD + 16))Mi MEM_LIM=$((8 * PER_POD + 64))Mi
+CPU_REQ=$((2 * PER_POD > 10 ? 2 * PER_POD : 10))m CPU_LIM=$((20 * PER_POD > 200 ? 20 * PER_POD : 200))m
 for t in curl jq; do command -v $t >/dev/null || die "$t is required"; done
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -143,16 +156,21 @@ up() {
   img=$(image)
   envf=$(mktemp); device_env >"$envf"; chmod 600 "$envf"
   have=$(containers | wc -l | tr -d ' ')
-  info "image $img; $have containers exist, target $N, $RATE/s"
-  for ((i = 1; i <= N; i++)); do
+  info "image $img; $have containers exist, target $N devices = $PODS containers x $PER_POD, $RATE/s"
+  local -a net=(--cap-add NET_ADMIN --device /dev/net/tun)
+  if [ "$PER_POD" -gt 1 ]; then
+    net=(--privileged)
+    echo "DEVICES_PER_POD=$PER_POD" >>"$envf"
+  fi
+  for ((i = 1; i <= PODS; i++)); do
     name=$(printf '%s-%05d' "$PREFIX" "$i")
     if docker inspect "$name" >/dev/null 2>&1; then
       [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || docker start "$name" >/dev/null
       continue
     fi
     docker run -d --name "$name" --label "$LABEL" --env-file "$envf" \
-      --cap-add NET_ADMIN --device /dev/net/tun -v "$name:/data" \
-      --memory 64m --restart unless-stopped --log-opt max-size=1m --log-opt max-file=2 \
+      "${net[@]}" -v "$name:/data" \
+      --memory "${MEM_LIM%Mi}m" --restart unless-stopped --log-opt max-size=1m --log-opt max-file=2 \
       "$img" >/dev/null
     started=$((started + 1))
     [ $((started % RATE)) = 0 ] && sleep 1
@@ -225,10 +243,10 @@ k8s() {
   local v img; v=$(cat "$REPO/images/loadtest-device/VERSION")
   img=${IMAGE:-ghcr.io/efriends-at/open-balena-loadtest-device:$v}
   cat <<EOF
-# $N simulated devices for $TLD. Apply to a cluster that is NOT the one running openBalena:
+# $N simulated devices for $TLD ($PODS pods x $PER_POD). Apply to a cluster that is NOT the one running openBalena:
 #   $0 k8s $N --target $TLD ... | kubectl --context <ctx> apply -f -
-# Scale: kubectl -n $NS scale deploy/sim-device --replicas=<n>. A pod that is recreated registers as a
-# new device; '$0 down' deletes all devices of the fleet.
+# Scale: kubectl -n $NS scale deploy/sim-device --replicas=<pods> ($PER_POD devices each). A pod that is
+# recreated registers new devices; '$0 down' deletes all devices of the fleet.
 apiVersion: v1
 kind: Namespace
 metadata: {name: $NS}
@@ -243,7 +261,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: sim-device, namespace: $NS}
 spec:
-  replicas: $N
+  replicas: $PODS
   selector: {matchLabels: {app: sim-device}}
   template:
     metadata: {labels: {app: sim-device}}
@@ -253,8 +271,9 @@ spec:
         - name: device
           image: $img
           envFrom: [{secretRef: {name: sim-device}}]
-          securityContext: {privileged: true}   # /dev/net/tun + NET_ADMIN for OpenVPN
-          resources: {requests: {cpu: 5m, memory: 16Mi}, limits: {cpu: 200m, memory: 64Mi}}
+          env: [{name: DEVICES_PER_POD, value: "$PER_POD"}]
+          securityContext: {privileged: true}   # /dev/net/tun, NET_ADMIN, network namespaces
+          resources: {requests: {cpu: $CPU_REQ, memory: $MEM_REQ}, limits: {cpu: $CPU_LIM, memory: $MEM_LIM}}
           volumeMounts: [{name: data, mountPath: /data}]
       volumes: [{name: data, emptyDir: {}}]
 EOF

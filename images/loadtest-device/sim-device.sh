@@ -17,7 +17,7 @@
 #   OS_VERSION         reported host OS                            (default "balenaOS 9.1.2"; the api refuses a
 #                      Supervisor version without an OS version)
 #   OS_VARIANT         default prod
-# State (/data): uuid + device API key, so a restarted container is the same device.
+# State ($DATA_DIR, default /data): uuid + device API key, so a restarted container is the same device.
 set -u
 
 API=${API:?API is required}
@@ -32,8 +32,10 @@ START_JITTER=${START_JITTER:-30}
 SUPERVISOR_VERSION=${SUPERVISOR_VERSION:-17.0.0}
 OS_VERSION=${OS_VERSION:-balenaOS 9.1.2}
 OS_VARIANT=${OS_VARIANT:-prod}
-D=/data
-mkdir -p $D /run/sim /www
+# DATA_DIR / RUN_DIR: set per device when one container runs several (sim-entry, DEVICES_PER_POD)
+D=${DATA_DIR:-/data}
+R=${RUN_DIR:-/run/sim}
+mkdir -p "$D" "$R/www"
 
 hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 rnd() { echo $(( $(hex 2 | sed 's/^/0x/') % ($1 + 1) )); } # 0..$1
@@ -45,23 +47,23 @@ log() { echo "$(date -u +%FT%TZ) [$SHORT] $*"; }
 
 CURL_CA=""
 if [ -n "${CA_B64:-}" ]; then
-  echo "$CA_B64" | base64 -d >/run/sim/ca.pem
-  cat /etc/ssl/certs/ca-certificates.crt /run/sim/ca.pem >/run/sim/ca-all.pem
-  CURL_CA="--cacert /run/sim/ca-all.pem"
+  echo "$CA_B64" | base64 -d >$R/ca.pem
+  cat /etc/ssl/certs/ca-certificates.crt $R/ca.pem >$R/ca-all.pem
+  CURL_CA="--cacert $R/ca-all.pem"
 fi
 
-# api <METHOD> <path> [json] [etag] [bearer]: response body in /run/sim/body; sets CODE, SECS, ERR
+# api <METHOD> <path> [json] [etag] [bearer]: response body in $R/body; sets CODE, SECS, ERR
 api() {
   local r
   # shellcheck disable=SC2086
   r=$(curl -sS -m 30 $CURL_CA -X "$1" -H "Authorization: Bearer ${5:-$KEY}" \
     ${3:+-H 'Content-Type: application/json' --data "$3"} ${4:+-H "If-None-Match: $4"} \
-    -D /run/sim/headers -o /run/sim/body -w '%{http_code} %{time_total}' "$API$2" 2>/run/sim/curl.err) \
+    -D $R/headers -o $R/body -w '%{http_code} %{time_total}' "$API$2" 2>$R/curl.err) \
     || r="000 0"
-  CODE=${r%% *} SECS=${r#* } ERR=$(tr '\n' ' ' </run/sim/curl.err | head -c 200)
-  : >/run/sim/curl.err
+  CODE=${r%% *} SECS=${r#* } ERR=$(tr '\n' ' ' <$R/curl.err | head -c 200)
+  : >$R/curl.err
 }
-body_head() { head -c 200 /run/sim/body 2>/dev/null; }
+body_head() { head -c 200 $R/body 2>/dev/null; }
 
 log "device $UUID (fleet $FLEET_ID, $DEVICE_TYPE)"
 sleep "$(rnd "$START_JITTER")"
@@ -81,13 +83,13 @@ if [ ! -f $D/registered ]; then
 fi
 
 # ---------------------------------------------------------------- hello world (public device URL)
-cat >/www/index.html <<EOF
+cat >$R/www/index.html <<EOF
 <!doctype html><title>openBalena load test</title>
 <h1>Hello world</h1>
 <p>Simulated device <code>$UUID</code>, up since $(date -u +%FT%TZ).</p>
 EOF
 # -f foreground, -v logs each request (seen through the VPN tunnel)
-httpd -f -v -p 80 -h /www 2>&1 | while IFS= read -r l; do log "http: $l"; done &
+httpd -f -v -p 80 -h $R/www 2>&1 | while IFS= read -r l; do log "http: $l"; done &
 
 # ---------------------------------------------------------------- OpenVPN (config from /os/v1/config, like os-config)
 vpn_config() {
@@ -96,21 +98,21 @@ vpn_config() {
     [ "$CODE" = 200 ] && break
     log "os config: HTTP $CODE $ERR"; sleep 30
   done
-  jq -r .services.openvpn.ca /run/sim/body >/run/sim/vpn-ca.crt
-  printf '%s\n%s\n' "$UUID" "$KEY" >/run/sim/vpn-auth
-  chmod 600 /run/sim/vpn-auth
+  jq -r .services.openvpn.ca $R/body >$R/vpn-ca.crt
+  printf '%s\n%s\n' "$UUID" "$KEY" >$R/vpn-auth
+  chmod 600 $R/vpn-auth
   # paths of this container; no up/down scripts, no user switch
-  jq -r .services.openvpn.config /run/sim/body | sed \
-    -e 's|^ca .*|ca /run/sim/vpn-ca.crt|' \
-    -e 's|^auth-user-pass .*|auth-user-pass /run/sim/vpn-auth|' \
+  jq -r .services.openvpn.config $R/body | sed \
+    -e "s|^ca .*|ca $R/vpn-ca.crt|" \
+    -e "s|^auth-user-pass .*|auth-user-pass $R/vpn-auth|" \
     -E -e '/^(up|down|up-restart|user|group|script-security)( |$)/d' \
-    >/run/sim/openvpn.conf
-  log "vpn: $(grep '^remote ' /run/sim/openvpn.conf)"
+    >$R/openvpn.conf
+  log "vpn: $(grep '^remote ' $R/openvpn.conf)"
 }
 vpn_config
 (
   while :; do
-    openvpn --config /run/sim/openvpn.conf --allow-compression asym 2>&1 | while IFS= read -r l; do
+    openvpn --config $R/openvpn.conf --allow-compression asym 2>&1 | while IFS= read -r l; do
       case $l in
         # the pushed "route <gateway>" duplicates the p2p peer route (same on balenaOS): harmless
         *"route add command failed"*) ;;
@@ -139,7 +141,7 @@ report() {
 poll() {
   api GET "/device/v3/$UUID/state" "" "$ETAG"
   case $CODE in
-    200) ETAG=$(grep -i '^etag:' /run/sim/headers | cut -d' ' -f2 | tr -d '\r'); log "state: 200 (${SECS}s)" ;;
+    200) ETAG=$(grep -i '^etag:' $R/headers | cut -d' ' -f2 | tr -d '\r'); log "state: 200 (${SECS}s)" ;;
     304) log "state: 304 (${SECS}s)" ;;
     *) log "state: HTTP $CODE (${SECS}s) $(body_head)${ERR:+ $ERR}" ;;
   esac
