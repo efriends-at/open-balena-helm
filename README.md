@@ -445,10 +445,20 @@ it copies the release the device runs on balenaCloud (needs [crane](https://gith
 helmcharts/scripts/login-cloud.sh                    # once, balenaCloud (~/.balena-cloud)
 helmcharts/scripts/login-openbalena.sh <dnsTld>      # once, openBalena (~/.balena-<dnsTld>; CA: --ca or helmcharts/ca-bundle-<dnsTld>.pem)
 # optional, for plain `balena`: login-openbalena.sh <dnsTld> --default (back: login-cloud.sh --default)
+helmcharts/scripts/migrate-fleets.sh plan --target <dnsTld> --ca <ca> [--cloud-org <handle>]   # read-only
+helmcharts/scripts/migrate-fleets.sh sync --target <dnsTld> --ca <ca> [--cloud-org <handle>]   # repeatable
 helmcharts/scripts/migrate-device.sh plan    <uuid> --target <dnsTld> --ca <ca>   # read-only
 helmcharts/scripts/migrate-device.sh prepare <uuid> --target <dnsTld> --ca <ca>   # fleet, vars, tags, release copy, OS/Supervisor releases
 helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> [--ssh-key ~/.ssh/id_rsa.pub]
 ```
+
+`migrate-fleets.sh sync` prepares whole fleets and can be run again at any time while devices are moved: it creates
+missing fleets, copies every release a device of the fleet runs or is pinned to (plus the newest and the target
+release; already copied ones are skipped) and creates missing fleet variables, configuration variables, services,
+service variables and tags. It never changes the release target of a fleet that already has one, and it keeps
+values that differ on openBalena (listed; `--overwrite` replaces them) and deletes nothing. Releases that balenaCloud
+has deleted cannot be copied; `plan` counts the devices that still run them (they get the fleet's release).
+`migrate-device.sh prepare` does the same per device (its fleet's settings, its release) plus the device itself.
 
 `run` backs up config.json and the app's volumes to `/mnt/data/ob-migration` on the device, joins it, rolls back to
 balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the

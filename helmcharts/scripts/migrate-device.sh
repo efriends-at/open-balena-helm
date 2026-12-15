@@ -53,10 +53,7 @@
 # core-next/service-relay from Supervisor 20 on) keep running and were reported under the balenaCloud image
 # names; openBalena rejected every report (401) until the names were gone.
 set -euo pipefail
-
 die() { echo "error: $*" >&2; exit 1; }
-info() { echo "==> $*" >&2; }
-note() { echo "    $*" >&2; }
 
 [ $# -ge 2 ] || { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1 UUID=$2; shift 2
@@ -77,64 +74,10 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1" ;;
   esac
 done
-[ -n "$TLD" ] || die "--target <dnsTld> is required"
 [ -z "$SSH_KEY" ] || [ -f "$SSH_KEY" ] || die "SSH key $SSH_KEY not found"
-for t in curl jq balena base64; do command -v $t >/dev/null || die "$t is required"; done
 
-CLOUD_API=${CLOUD_API:-https://api.balena-cloud.com}
 MIGRATION_TAG=${MIGRATION_TAG:-migrated-to-openbalena}
-CLOUD_DATA_DIR=${CLOUD_DATA_DIR:-$HOME/.balena-cloud}
-TARGET_DATA_DIR=${TARGET_DATA_DIR:-$HOME/.balena-$TLD}
-T_API=https://api.$TLD
-T_UI=https://admin.$TLD
-
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/ob-migrate.XXXXXX")
-chmod 700 "$WORK"
-trap 'rm -rf "$WORK"' EXIT
-
-CA_BUNDLE=""
-if [ -n "$CA" ]; then
-  [ -f "$CA" ] || die "CA file $CA not found"
-  CA_BUNDLE=$WORK/ca.pem
-  { for f in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do [ -f $f ] && cat $f; done; cat "$CA"; } >"$CA_BUNDLE"
-fi
-
-token() { # <data dir> <login hint>
-  [ -s "$1/token" ] || die "not logged in ($1). Run: $2"
-  cat "$1/token"
-}
-CLOUD_TOKEN=$(token "$CLOUD_DATA_DIR" "$(dirname "$0")/login-cloud.sh")
-T_TOKEN=$(token "$TARGET_DATA_DIR" "$(dirname "$0")/login-openbalena.sh $TLD${CA:+ --ca $CA}")
-
-# balena CLI against the target, with its own login
-tbalena() {
-  env BALENARC_DATA_DIRECTORY="$TARGET_DATA_DIR" BALENARC_BALENA_URL="$TLD" ${CA:+"NODE_EXTRA_CA_CERTS=$CA"} balena "$@"
-}
-cbalena() { env -u NODE_EXTRA_CA_CERTS BALENARC_DATA_DIRECTORY="$CLOUD_DATA_DIR" BALENARC_BALENA_URL=balena-cloud.com balena "$@"; }
-
-# pine rejects fully encoded query strings: encode only what breaks the URL
-enc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e "s/'/%27/g" -e 's/#/%23/g' -e 's/+/%2B/g'; }
-q() { printf "'%s'" "${1//\'/\'\'}"; } # OData string literal
-
-# req <cloud|target|ui> <METHOD> <path> [json body] -> body on stdout, dies on HTTP >= 400
-req() {
-  local side=$1 method=$2 path=$3 body=${4:-} base tok out code
-  local -a extra=()
-  case $side in
-    cloud) base=$CLOUD_API/v7; tok=$CLOUD_TOKEN ;;
-    target) base=$T_API/v7; tok=$T_TOKEN ;;
-    ui) base=$T_UI; tok=$T_TOKEN ;;
-  esac
-  [ "$side" != cloud ] && [ -n "$CA_BUNDLE" ] && extra+=(--cacert "$CA_BUNDLE")
-  [ -n "$body" ] && extra+=(-H 'Content-Type: application/json' --data "$body")
-  out=$(curl -sS -m 60 -X "$method" -H "Authorization: Bearer $tok" ${extra[@]+"${extra[@]}"} \
-    -w $'\n%{http_code}' "$base/$(enc "$path")") || die "$method $side $path failed"
-  code=${out##*$'\n'}
-  out=${out%$'\n'*}
-  [ "$code" -lt 400 ] || die "$method $side $path -> HTTP $code: $out"
-  printf '%s' "$out"
-}
-get() { req "$1" GET "$2" | jq -c '.d'; }
+. "$(dirname "$0")/migrate-common.sh"
 
 # ---------------------------------------------------------------- read balenaCloud
 read_cloud() {
@@ -217,31 +160,6 @@ EOF
 }
 
 # ---------------------------------------------------------------- write helpers
-# upsert <resource> <parent field> <parent id> <key field> <items [{key,value}]>
-upsert() {
-  local res=$1 pf=$2 pid=$3 kf=$4 items=$5 existing n i key value cur
-  n=$(jq length <<<"$items")
-  [ "$n" -gt 0 ] || return 0
-  existing=$(get target "$res?\$filter=$pf eq $pid&\$select=id,$kf,value")
-  for ((i = 0; i < n; i++)); do
-    key=$(jq -r ".[$i].key" <<<"$items")
-    value=$(jq -r ".[$i].value" <<<"$items")
-    cur=$(jq -c --arg k "$key" --arg kf "$kf" 'map(select(.[$kf] == $k))[0] // empty' <<<"$existing")
-    if [ -z "$cur" ]; then
-      req target POST "$res" "$(jq -nc --arg pf "$pf" --argjson pid "$pid" --arg kf "$kf" --arg k "$key" --arg v "$value" '{($pf): $pid, ($kf): $k, value: $v}')" >/dev/null
-      note "+ $res $key"
-    elif [ "$(jq -r .value <<<"$cur")" != "$value" ]; then
-      if [ $OVERWRITE = 1 ]; then
-        req target PATCH "$res($(jq -r .id <<<"$cur"))" "$(jq -nc --arg v "$value" '{value: $v}')" >/dev/null
-        note "~ $res $key (overwritten)"
-      else
-        note "! $res $key differs on the target, kept (use --overwrite)"
-      fi
-    fi
-  done
-}
-
-target_service_id() { get target "service?\$select=id&\$filter=application eq $T_APP_ID and service_name eq $(q "$1")" | jq -r '.[0].id // empty'; }
 
 prepare() {
   info "prepare openBalena fleet $ORG/$FLEET"
@@ -254,7 +172,7 @@ prepare() {
   upsert application_tag application "$T_APP_ID" tag_key "$C_APP_TAG"
 
   if [ $COPY_RELEASE = 1 ] && [ -n "$C_RUN_COMMIT" ]; then
-    [ -n "$T_RUN_REL_ID" ] && note "= release ${C_RUN_COMMIT:0:7} exists" || copy_release
+    T_RUN_REL_ID=$(copy_release "$C_RUN_REL_ID" "$T_APP_ID")
     T_REL=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=commit)" | jq -r '.[0].should_be_running__release[0].commit // empty')
   fi
   [ -n "$T_REL" ] || die "fleet $ORG/$FLEET has no release. Deploy the app first, then run again:
@@ -263,7 +181,7 @@ prepare() {
 
   local svc sid
   for svc in $(jq -r 'map(.service) | unique | .[]' <<<"$C_SVC_ENV"); do
-    sid=$(target_service_id "$svc")
+    sid=$(target_service_id "$T_APP_ID" "$svc")
     [ -n "$sid" ] || { note "! service $svc not in the target release, its fleet service variables are skipped"; continue; }
     upsert service_environment_variable service "$sid" name "$(jq -c --arg s "$svc" 'map(select(.service == $s))' <<<"$C_SVC_ENV")"
   done
@@ -288,7 +206,7 @@ prepare() {
   fi
   local si
   for svc in $(jq -r 'map(.service) | unique | .[]' <<<"$C_DEV_SVC_ENV"); do
-    sid=$(target_service_id "$svc")
+    sid=$(target_service_id "$T_APP_ID" "$svc")
     [ -n "$sid" ] || { note "! service $svc not in the target release, its device service variables are skipped"; continue; }
     si=$(get target "service_install?\$select=id&\$filter=device eq $T_DEV_ID and installs__service eq $sid" | jq -r '.[0].id // empty')
     [ -n "$si" ] || si=$(req target POST service_install "{\"device\":$T_DEV_ID,\"installs__service\":$sid}" | jq -r .id)
@@ -308,66 +226,6 @@ prepare() {
   info "Supervisor target $SUP_VERSION"
   req ui POST device-supervisor-target "$(jq -nc --argjson d "$T_DEV_ID" --arg v "$SUP_VERSION" '{deviceId: $d, version: $v}')" >/dev/null
   note "= Supervisor target set"
-}
-
-# Copy the device's balenaCloud release into the target fleet, like `balena deploy` creates one
-# (release, services, images), but with the images copied by crane (same digests) instead of built.
-copy_release() {
-  command -v crane >/dev/null || die "crane is required to copy the release (brew install crane); or deploy a release and pass --no-release-copy"
-  local rel imgs n i im svc src hash sid new img_id dst prev me
-  rel=$(get cloud "release($C_RUN_REL_ID)?\$select=commit,composition" | jq -c '.[0]')
-  imgs=$(get cloud "image?\$select=is_stored_at__image_location,content_hash,image_size&\$filter=release_image/any(ri:ri/is_part_of__release eq $C_RUN_REL_ID)&\$expand=is_a_build_of__service(\$select=service_name)" \
-    | jq -c 'map({svc: .is_a_build_of__service[0].service_name, loc: .is_stored_at__image_location, hash: .content_hash, size: .image_size})')
-  n=$(jq length <<<"$imgs")
-  [ "$n" -gt 0 ] || die "release $C_RUN_COMMIT has no images on balenaCloud"
-  jq -e 'all(.[]; .hash != null and .loc != null)' <<<"$imgs" >/dev/null || die "release $C_RUN_COMMIT has images without digest on balenaCloud"
-  info "copy release $C_RUN_COMMIT ($n image(s)) from balenaCloud"
-  prev=$(get target "application($T_APP_ID)?\$select=should_track_latest_release&\$expand=should_be_running__release(\$select=id)" | jq -c '.[0]')
-  me=$(curl -sS -m 60 ${CA_BUNDLE:+--cacert "$CA_BUNDLE"} -H "Authorization: Bearer $T_TOKEN" "$T_API/user/v1/whoami" | jq -r '.id // empty')
-  [ -n "$me" ] || die "could not read the target user (whoami)"
-  T_RUN_REL_ID=$(req target POST release "$(jq -nc --argjson a "$T_APP_ID" --argjson u "$me" --arg c "$C_RUN_COMMIT" --argjson comp "$(jq -c '.composition // {}' <<<"$rel")" --arg t "$(date -u +%FT%TZ)" \
-    '{belongs_to__application: $a, is_created_by__user: $u, commit: $c, composition: $comp, status: "running", source: "local", start_timestamp: $t}')" | jq -r .id)
-  mkdir -p "$WORK/docker"
-  for ((i = 0; i < n; i++)); do
-    im=$(jq -c ".[$i]" <<<"$imgs")
-    svc=$(jq -r .svc <<<"$im") src=$(jq -r .loc <<<"$im") hash=$(jq -r .hash <<<"$im")
-    sid=$(target_service_id "$svc")
-    [ -n "$sid" ] || sid=$(req target POST service "$(jq -nc --argjson a "$T_APP_ID" --arg s "$svc" '{application: $a, service_name: $s}')" | jq -r .id)
-    new=$(req target POST image "$(jq -nc --argjson s "$sid" --arg t "$(date -u +%FT%TZ)" '{is_a_build_of__service: $s, status: "running", start_timestamp: $t}')")
-    img_id=$(jq -r .id <<<"$new") dst=$(jq -r .is_stored_at__image_location <<<"$new")
-    req target POST release_image "{\"image\":$img_id,\"is_part_of__release\":$T_RUN_REL_ID}" >/dev/null
-    # registry tokens of both sides, only for this crane call
-    jq -n --arg sh "${src%%/*}" --arg st "$(regtoken cloud "${src%%/*}" "${src#*/}" pull)" \
-          --arg dh "${dst%%/*}" --arg dt "$(regtoken target "${dst%%/*}" "${dst#*/}" push,pull)" \
-      '{auths: {($sh): {registrytoken: $st}, ($dh): {registrytoken: $dt}}}' >"$WORK/docker/config.json"
-    # crane first tries a cross-repository mount, which cannot work between two registries ("retrying without mount")
-    DOCKER_CONFIG=$WORK/docker crane copy "$src@$hash" "$dst:latest" >"$WORK/crane.log" 2>&1 \
-      || { grep -v 'retrying without mount' "$WORK/crane.log" | tail -5 >&2; die "crane copy of $svc failed"; }
-    [ "$(DOCKER_CONFIG=$WORK/docker crane digest "$dst:latest")" = "$hash" ] || die "$svc: digest on the target differs from $hash"
-    rm -f "$WORK/docker/config.json"
-    req target PATCH "image($img_id)" "$(jq -nc --arg h "$hash" --arg z "$(jq -r .size <<<"$im")" --arg t "$(date -u +%FT%TZ)" \
-      '{status: "success", content_hash: $h, image_size: $z, push_timestamp: $t, end_timestamp: $t, dockerfile: ""}')" >/dev/null
-    note "+ $svc: $hash -> $dst"
-  done
-  req target PATCH "release($T_RUN_REL_ID)" "$(jq -nc --arg t "$(date -u +%FT%TZ)" '{status: "success", end_timestamp: $t}')" >/dev/null
-  note "+ release ${C_RUN_COMMIT:0:7} (id $T_RUN_REL_ID)"
-  # the copy must not move a fleet that already had a release (a fleet tracking latest jumps to it)
-  local was now
-  was=$(jq -r '.should_be_running__release[0].id // empty' <<<"$prev")
-  now=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=id)" | jq -r '.[0].should_be_running__release[0].id // empty')
-  if [ -n "$was" ] && [ "$now" != "$was" ]; then
-    req target PATCH "application($T_APP_ID)" "{\"should_be_running__release\":$was}" >/dev/null
-    req target PATCH "application($T_APP_ID)" "{\"should_track_latest_release\":$(jq .should_track_latest_release <<<"$prev")}" >/dev/null
-    note "= fleet target kept (release id $was)"
-  fi
-}
-
-regtoken() { # <cloud|target> <registry host> <repository> <actions> -> registry bearer token
-  local api tok
-  local -a extra=()
-  case $1 in cloud) api=$CLOUD_API tok=$CLOUD_TOKEN ;; target) api=$T_API tok=$T_TOKEN; [ -n "$CA_BUNDLE" ] && extra+=(--cacert "$CA_BUNDLE") ;; esac
-  curl -sS -m 60 --fail ${extra[@]+"${extra[@]}"} -H "Authorization: Bearer $tok" \
-    "$api/auth/v1/token?service=$2&scope=repository:$3:$4" | jq -r '.token // empty'
 }
 
 sync_os() {
