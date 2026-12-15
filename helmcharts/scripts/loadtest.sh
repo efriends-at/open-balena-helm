@@ -239,9 +239,30 @@ down() {
   fi
 }
 
+# IPv4 address of a host name, resolved here once (see k8s: hostAliases)
+resolve4() {
+  local ip
+  ip=$(dig +short "$1" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | tail -1)
+  [ -n "$ip" ] || ip=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}')
+  [ -n "$ip" ] || die "cannot resolve $1"
+  echo "$ip"
+}
+
 k8s() {
   local v img; v=$(cat "$REPO/images/loadtest-device/VERSION")
   img=${IMAGE:-ghcr.io/efriends-at/open-balena-loadtest-device:$v}
+  # The devices resolve api./vpn. through /etc/hosts, not the cluster DNS: PER_POD devices per pod, each
+  # in its own network namespace behind NAT, with musl's parallel A/AAAA lookups and ndots:5 search
+  # expansion overran a single CoreDNS ("Could not resolve host", openvpn "Could not determine IPv4/IPv6
+  # protocol") - a failure of the load generator, not of openBalena. Real devices use their own resolver.
+  # host names the devices use: the API and the OpenVPN remote(s) of the OS config (e.g. cloudlink.<tld>)
+  local hosts h aliases="" ip
+  hosts=$(printf '%s\n' "api.$TLD" "vpn.$TLD"
+    curl -fsS -m 20 ${CA:+--cacert "$CA"} "$API/os/v1/config" 2>/dev/null |
+      jq -r '.services.openvpn.config // ""' | awk '$1 == "remote" {print $2}')
+  for h in $(echo "$hosts" | sort -u); do ip=$(resolve4 "$h"); aliases+="$ip $h"$'\n'; done
+  # one hostAliases entry per address
+  aliases=$(echo -n "$aliases" | awk '{h[$1] = h[$1] (h[$1] ? ", " : "") "\"" $2 "\""} END {for (i in h) printf "        - {ip: \"%s\", hostnames: [%s]}\n", i, h[i]}')
   cat <<EOF
 # $N simulated devices for $TLD ($PODS pods x $PER_POD). Apply to a cluster that is NOT the one running openBalena:
 #   $0 k8s $N --target $TLD ... | kubectl --context <ctx> apply -f -
@@ -267,6 +288,9 @@ spec:
     metadata: {labels: {app: sim-device}}
     spec:
       enableServiceLinks: false
+      hostAliases:
+$aliases
+      dnsConfig: {options: [{name: ndots, value: "1"}]}
       containers:
         - name: device
           image: $img
