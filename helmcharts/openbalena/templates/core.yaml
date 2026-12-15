@@ -53,6 +53,13 @@ spec:
             - -c
             - |
               sed -i 's/^NUM_WORKERS=.*/NUM_WORKERS={{ "{{" }}getenv "NUM_WORKERS"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
+              # state-patch-v3: count each reported image location once. Supervisor 20.x runs core-next
+              # and service-relay from one image (same content hash, two locations); the device maps
+              # both to one location, the check saw 2 reported vs 1 matched image and answered 401,
+              # so os_version/release/api_port were never stored. The release check itself is kept.
+              f=/usr/src/app/src/features/device-state/routes/state-patch-v3.ts
+              sed -i 's/if (imageLocations\.length !== appImages\.length)/if (new Set(imageLocations).size !== appImages.length)/' $f
+              grep -q 'new Set(imageLocations).size' $f || echo "WARN: state-patch-v3 image-location patch not applied (upstream changed)" >&2
               {{- if and (include "ob.dbExternal" .) .Values.db.external.pg15Compat }}
               # db.external.pg15Compat: keep the role's search_path (public, pg_catalog)
               sed -i '/^PG_SCHEMA=/d' /usr/src/app/config/confd/templates/env.tmpl

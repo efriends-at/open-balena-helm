@@ -2,7 +2,7 @@ apiVersion: v2
 name: openbalena
 description: openBalena core stack (api, registry, vpn, db, redis, s3, private CA, haproxy) for Kubernetes
 type: application
-version: 0.3.0
+version: 0.3.1
 # matches balena-io/open-balena release whose component versions are pinned in values.yaml
 appVersion: "5.0.1"
 home: https://github.com/balena-io/open-balena
