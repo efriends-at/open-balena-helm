@@ -454,7 +454,10 @@ helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> 
 balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the
 volumes into the new fleet's volumes. Once the balenaCloud app's containers are gone, the device reboots once: until
 then openBalena rejects the Supervisor's first state report (it still lists the balenaCloud app), so the dashboard
-shows no OS version and Reboot/Restart fail with 502. The script waits until the device is online on openBalena and
+shows no OS version and Reboot/Restart fail with 502. Before that reboot it removes the balenaCloud registry's image
+names and the Supervisor's image rows for them (the layers stay): apps with the same uuid and release on both sides,
+such as the Supervisor's own core-next/service-relay from Supervisor 20 on, kept running and were reported under the
+balenaCloud names, and openBalena rejected every state report (401). The script waits until the device is online on openBalena and
 runs the fleet's release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
 alone apart from the device tag `migrated-to-openbalena` = `<UTC time> <dnsTld>` (key: `MIGRATION_TAG`), set
 once the device is online on openBalena. The device-side part was tested against a simulated device only.
@@ -485,7 +488,9 @@ Steps, in order:
    start the 18.x image again via `supervisor.conf`; it recreates the services and hands over again.
 7. On the device (host OS shell), run `os-config join '<json>'` with the generated config. Add `logsEndpoint` (and keep
    `vpnEndpoint`), since `os-config` does not replace them. Once the new release runs and the balenaCloud app is gone,
-   reboot (or restart `balena-supervisor`) so the Supervisor reports OS version and API port again. Keep a copy of the old `/mnt/boot/config.json` and,
+   reboot (or restart `balena-supervisor`) so the Supervisor reports OS version and API port again. If the
+   Supervisor's state reports keep failing with 401, remove the images' `registry2.balena-cloud.com/...` names and the
+   Supervisor's `image` rows with those names (Supervisor stopped), as `migrate-device.sh` does before its reboot. Keep a copy of the old `/mnt/boot/config.json` and,
    ideally, an SSH key in `os.sshKeys` for LAN access if something goes wrong. Do not reboot right after the join:
    `update-ca-certificates` must finish first, otherwise `/etc/ssl/certs` stays incomplete and the engine cannot pull.
 

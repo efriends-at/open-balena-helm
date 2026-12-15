@@ -32,7 +32,8 @@
 #   3. starts a transient systemd unit that: os-config join -> waits for the CA store and the target API
 #      (rolls back to the balenaCloud config if the API stays unreachable for 10 min) -> update-balena-supervisor
 #      -> restarts balenaEngine (reload CAs) -> waits for the new fleet's volumes -> restores the backup
-#      -> waits until the old fleet's containers are gone -> reboots the device
+#      -> waits until the old fleet's containers are gone -> forgets balenaCloud's registry (image names and the
+#      Supervisor's image rows; layers stay) -> reboots the device
 #   Progress on the device: /mnt/data/ob-migration/{status,post-join.log}
 #
 # Why the reboot: the Supervisor's first state report on openBalena still lists the balenaCloud app,
@@ -40,6 +41,9 @@
 # and the device info of that first report (OS version, Supervisor API port and secret) never arrives:
 # the dashboard shows no OS version and Reboot/Restart fail with 502. A Supervisor restart once the
 # balenaCloud app is gone sends the full report again; the reboot also starts everything on the new config.
+# Why the image cleanup: apps with the same uuid and release on both sides (the Supervisor's own app,
+# core-next/service-relay from Supervisor 20 on) keep running and were reported under the balenaCloud image
+# names; openBalena rejected every report (401) until the names were gone.
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -325,11 +329,40 @@ D=/mnt/data/ob-migration
 . $D/env
 log() { echo "$(date -u +%FT%TZ) $*" >>$D/post-join.log; }
 st() { echo "$1" >$D/status; log "status: $1"; }
+# Images the device pulled from balenaCloud's registry keep their names there, and the Supervisor's
+# image table keeps rows with those names. For apps that have the same uuid and release on both sides
+# (the Supervisor's own app with core-next/service-relay from Supervisor 20 on) the Supervisor keeps the
+# running containers and reports them under the balenaCloud names, which openBalena does not know:
+# every state report gets a 401. Drop those rows and names; the layers stay, the Supervisor re-tags
+# the images from the new registry (no download) and reports the openBalena names.
+forget_old_registry() {
+  reg=$(jq -r '.registryEndpoint // empty' $D/config.json.balenacloud)
+  [ -n "$reg" ] || { log "no registryEndpoint in the balenaCloud config, image cleanup skipped"; return 0; }
+  sv=$(balena-engine inspect -f '{{.Config.Image}}' balena_supervisor 2>/dev/null)
+  [ -n "$sv" ] || { log "no balena_supervisor container, image cleanup skipped"; return 0; }
+  st forgetting-old-images
+  systemctl stop balena-supervisor >>$D/post-join.log 2>&1
+  balena-engine run --rm --network none --entrypoint node --env REG="$reg" \
+    -v /mnt/data/resin-data/balena-supervisor:/data "$sv" -e '
+      const s = require("/usr/src/app/node_modules/sqlite3");
+      const db = new s.Database("/data/database.sqlite", s.OPEN_READWRITE);
+      db.run("DELETE FROM image WHERE name LIKE ?", [process.env.REG + "/%"], function (e) {
+        console.log(e ? "image table cleanup failed: " + e.message : "removed " + this.changes + " image rows of " + process.env.REG);
+        db.close();
+      });' >>$D/post-join.log 2>&1 || log "image table cleanup failed"
+  for ref in $(balena-engine images --digests --format '{{.Repository}}@{{.Digest}}' | grep "^$reg/" | grep -v '@<none>$' | sort -u); do
+    balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
+  done
+  for ref in $(balena-engine images --format '{{.Repository}}:{{.Tag}}' | grep "^$reg/" | grep -v ':<none>$' | sort -u); do
+    balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
+  done
+}
 finish() {
   st waiting-old-app
   i=0
   while [ $i -lt 180 ] && [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$OLD)" ]; do sleep 10; i=$((i + 1)); done
   [ $i -lt 180 ] || log "balenaCloud app containers still present after 30 min, rebooting anyway"
+  forget_old_registry
   st done
   log "rebooting so the Supervisor reports its full state (OS version, API port) to openBalena"
   sleep 5
