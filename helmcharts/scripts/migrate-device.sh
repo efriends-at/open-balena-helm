@@ -32,7 +32,14 @@
 #   3. starts a transient systemd unit that: os-config join -> waits for the CA store and the target API
 #      (rolls back to the balenaCloud config if the API stays unreachable for 10 min) -> update-balena-supervisor
 #      -> restarts balenaEngine (reload CAs) -> waits for the new fleet's volumes -> restores the backup
+#      -> waits until the old fleet's containers are gone -> reboots the device
 #   Progress on the device: /mnt/data/ob-migration/{status,post-join.log}
+#
+# Why the reboot: the Supervisor's first state report on openBalena still lists the balenaCloud app,
+# which openBalena does not know, so the API rejects it (401). The Supervisor then only reports changes,
+# and the device info of that first report (OS version, Supervisor API port and secret) never arrives:
+# the dashboard shows no OS version and Reboot/Restart fail with 502. A Supervisor restart once the
+# balenaCloud app is gone sends the full report again; the reboot also starts everything on the new config.
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -318,6 +325,17 @@ D=/mnt/data/ob-migration
 . $D/env
 log() { echo "$(date -u +%FT%TZ) $*" >>$D/post-join.log; }
 st() { echo "$1" >$D/status; log "status: $1"; }
+finish() {
+  st waiting-old-app
+  i=0
+  while [ $i -lt 180 ] && [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$OLD)" ]; do sleep 10; i=$((i + 1)); done
+  [ $i -lt 180 ] || log "balenaCloud app containers still present after 30 min, rebooting anyway"
+  st done
+  log "rebooting so the Supervisor reports its full state (OS version, API port) to openBalena"
+  sleep 5
+  systemctl reboot
+  exit 0
+}
 sleep 10
 st joining
 if ! os-config join "$(cat $D/new-config.json)" >>$D/post-join.log 2>&1; then st join-failed; exit 1; fi
@@ -340,7 +358,7 @@ update-balena-supervisor >>$D/post-join.log 2>&1 || log "update-balena-superviso
 # balenaEngine caches the CA store from its first TLS connection: restart so it trusts the new registry
 systemctl restart balena.service >>$D/post-join.log 2>&1 || log "engine restart failed"
 VOLS=$(ls $D/volumes 2>/dev/null)
-if [ -z "$VOLS" ]; then st done; exit 0; fi
+[ -n "$VOLS" ] || finish
 st waiting-volumes
 i=0
 while [ $i -lt 180 ]; do
@@ -361,7 +379,7 @@ for v in $VOLS; do
 done
 [ -n "$ids" ] && balena-engine start $ids >>$D/post-join.log 2>&1
 systemctl start balena-supervisor >>$D/post-join.log 2>&1
-st done
+finish
 EOS
 }
 
@@ -392,7 +410,7 @@ for v in /var/lib/docker/volumes/\${OLD}_*; do
 done
 [ -n "\$ids" ] && balena-engine start \$ids >/dev/null
 [ \$rc = 0 ] || { echo "OBM_ERR volume backup failed"; exit 1; }
-printf 'NEW=%s\nAPI=%s\n' $T_APP_ID $T_API >\$D/env
+printf 'OLD=%s\nNEW=%s\nAPI=%s\n' \$OLD $T_APP_ID $T_API >\$D/env
 echo '$(base64 <"$WORK/target.json" | tr -d '\n')' | base64 -d >\$D/target-config.json
 chmod 600 \$D/target-config.json
 jq -c --slurpfile old \$D/config.json.balenacloud --argjson keys '$keys' '
@@ -432,7 +450,9 @@ wait_target() {
     if [ "$hb" = online ] && [ "$rel" = "$want" ]; then
       info "device is online on openBalena and runs release $want"
       tag_cloud
-      note "volume restore happens on the device right after this; check /mnt/data/ob-migration/status (should end in 'done')"
+      note "the device restores its volumes (if any), waits for the balenaCloud app to be removed and then reboots once:"
+      note "OS version and Supervisor API (Reboot/Restart in the dashboard) show up after that reboot"
+      note "progress: /mnt/data/ob-migration/status (should end in 'done')"
       note "the balenaCloud record is left as is: delete it once everything works"
       return
     fi
