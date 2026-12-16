@@ -110,18 +110,25 @@ prepare() {
   check_image
   log "backing up the boot partition"
   [ -f boot32-backup.tar ] || tar -C $BOOT -cf boot32-backup.tar --exclude ./rollback-32bit .
-  mkdir -p $RB
-  for f in kernel7.img boot.scr resinOS_uEnv.txt config.json device-type.json cmdline.txt; do
-    [ -f $RB/$f ] || cp -p $BOOT/$f $RB/$f
-  done
-  cat > $RB/README.txt <<EOF
+  # complete copy of the 32-bit boot partition on the boot partition itself, so the way back by SD card works with
+  # any PC (FAT); commit also replaces firmware, device trees and overlays
+  if [ ! -f $RB/.complete ]; then
+    local used free
+    used=$(du -sk --exclude=rollback-32bit $BOOT | awk '{print $1}')
+    free=$(df -k $BOOT | awk 'NR==2{print $4}')
+    [ "$free" -gt $((used * 2 + 4096)) ] || die "boot partition: ${free}K free, need room for a ${used}K copy plus the 64-bit files"
+    rm -rf $RB; mkdir -p $RB
+    tar -C $BOOT -cf - --exclude ./rollback-32bit . | tar -C $RB -xf -
+    touch $RB/.complete
+  fi
+  cat > $RB/README.txt <<EOF2
 Back to 32-bit by hand (SD card in a PC, FAT partition resin-boot):
-  copy kernel7.img, boot.scr, resinOS_uEnv.txt, config.json, device-type.json, cmdline.txt
-  from rollback-32bit/ to the top level (overwrite). kernel8.img may stay: the firmware prefers kernel7.img.
+  copy everything in rollback-32bit/ to the top level of the partition (overwrite all).
+  kernel8.img may stay: the firmware prefers kernel7.img.
   resinOS_uEnv.txt then says resin_root_part=$(printf %x "$ACTIVE_IDX") (the 32-bit root, p$ACTIVE_IDX).
 Then switch the device back in the API (raspberrypi3, armv7hf Supervisor, its 32-bit host OS release).
-Full copy of the old boot partition: $WORK/boot32-backup.tar
-EOF
+Also on the device: $WORK/boot32-backup.tar
+EOF2
   sync -f $BOOT
   log "prepare done. Free on boot: $(df -h $BOOT | awk 'NR==2{print $4}')"
 }
@@ -131,7 +138,7 @@ commit() {
   cd $WORK
   echo "$ROOT_SHA256  rootA64.img" | sha256sum -c || die "run prepare first"
   check_image
-  for f in kernel7.img boot.scr resinOS_uEnv.txt config.json; do [ -f $RB/$f ] || die "backup $RB/$f missing, run prepare"; done
+  [ -f $RB/.complete ] && [ -f $RB/kernel7.img ] || die "backup $RB incomplete, run prepare"
 
   log "stopping the Supervisor"
   systemctl stop update-balena-supervisor.timer balena-supervisor || true
