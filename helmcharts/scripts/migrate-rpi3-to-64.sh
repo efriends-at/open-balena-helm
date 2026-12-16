@@ -7,7 +7,12 @@
 #   migrate-rpi3-to-64.sh check     # read only: hardware, running OS, partitions
 #   migrate-rpi3-to-64.sh prepare   # download + verify the image, back up boot files. The device still boots 32-bit.
 #   migrate-rpi3-to-64.sh commit    # write the inactive root partition and the boot partition. No reboot.
-# Then switch the device in the API (device type, aarch64 Supervisor, host OS release) and reboot.
+# Then switch the device in the API (device type, aarch64 Supervisor, host OS release) and reboot. After the reboot:
+#   migrate-rpi3-to-64.sh report    # read only: state, rollback-health, Supervisor, journal excerpts (any OS)
+#
+# Every run is logged to /mnt/data/migrate64-logs/<UTC time>-<command>.log, ends with a state snapshot, and refreshes
+# /mnt/data/migrate64-logs/bundle.tar.gz (all logs), which rpi3-to-64-api.sh logs fetches through the dashboard.
+# The logs stay when /mnt/data/migrate64 (image, ~600 MB) is removed.
 #
 # commit does what a regular HUP does (hostapp-update + hooks 1-bootfiles, 80-rollback, 99-resin-uboot):
 #  - the official image's resin-rootA partition (a complete hostapp sysroot) is written to the inactive root
@@ -27,6 +32,7 @@ P1_START=8192;  P1_SIZE=81920
 P2_START=90112; P2_SIZE=655360
 
 WORK=/mnt/data/migrate64
+LOGDIR=/mnt/data/migrate64-logs
 BOOT=/mnt/boot
 RB=$BOOT/rollback-32bit
 BLACKLIST="config.json config.txt extra_uEnv.txt splash/balena-logo.png"
@@ -195,15 +201,65 @@ commit() {
   log "Next: switch the device in the API, then reboot."
 }
 
+# state of the device, at the end of every run (and all of `report`)
+snapshot() {
+  echo "----- snapshot $(date -u +%FT%TZ)"
+  echo "model: $(tr -d '\0' </proc/device-tree/model) ($(awk '/^Revision/ {print $3}' /proc/cpuinfo)), kernel $(uname -m) $(uname -r)"
+  grep -E '^(VERSION|SLUG|VARIANT_ID)=' /etc/os-release | tr '\n' ' '; echo
+  echo "uptime: $(uptime)"
+  echo "active root: $(readlink -f "$(findmnt -n -o SOURCE /mnt/sysroot/active)" 2>/dev/null)"
+  echo "resinOS_uEnv.txt: $(tr '\n' ' ' <$BOOT/resinOS_uEnv.txt 2>/dev/null)"
+  echo "config.json deviceType: $(jq -r .deviceType $BOOT/config.json 2>/dev/null)"
+  echo "kernel files: $(cd $BOOT && ls kernel*.img 2>/dev/null | tr '\n' ' ')"
+  echo "rollback state: $(cd /mnt/state && ls -d rollback-* 2>/dev/null | tr '\n' ' ') $(cat /mnt/state/rollback-health-variables 2>/dev/null)"
+  echo "rollback-32bit backup: $([ -f $RB/.complete ] && echo complete || echo none)"
+  echo "VPN: $([ -f /run/openvpn/vpn_status/active ] && echo online || echo offline)"
+  df -h $BOOT /mnt/sysroot/active /mnt/data 2>/dev/null | sed 's/^/  /'
+  balena-engine ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null | while IFS=$'\t' read -r n st img; do
+    echo "  container $n: $st, $(balena-engine image inspect -f '{{.Architecture}}' "$img" 2>/dev/null) $(balena-engine inspect -f '{{.Config.Image}}' "$n" 2>/dev/null | cut -c1-90)"
+  done
+}
+
+report() {
+  snapshot
+  for u in rollback-health rollback-altboot rollback-commit update-balena-supervisor balena-supervisor disk-watchdogd openvpn; do
+    echo "----- journal $u (this boot)"
+    journalctl -b -u $u --no-pager -o short-iso 2>/dev/null | tail -n 60
+  done
+  echo "----- boots"; journalctl --list-boots --no-pager 2>/dev/null | tail -n 5
+  echo "----- disk-watchdog boot history"; tail -n 5 /mnt/state/disk-watchdog/boot-history 2>/dev/null
+}
+
+bundle() {
+  local rc=$?
+  set +e
+  snapshot
+  echo "----- exit code $rc"
+  sync
+  sleep 1 # let tee write the last lines
+  tar -C $LOGDIR -czf $LOGDIR/.bundle.tmp --exclude ./bundle.tar.gz --exclude ./.bundle.tmp . && mv $LOGDIR/.bundle.tmp $LOGDIR/bundle.tar.gz
+}
+
+case "${1:-}" in
+  check|prepare|commit|report) ;;
+  *) echo "usage: $0 check|prepare|commit|report" >&2; exit 2 ;;
+esac
+
 # keep IO at idle priority so disk-watchdogd's reads get through
 if [ -z "${MIGRATE64_NICED:-}" ]; then
   export MIGRATE64_NICED=1
   exec ionice -c3 nice -n 19 "$0" "$@"
 fi
 
-case "${1:-}" in
+mkdir -p $LOGDIR
+LOG=$LOGDIR/$(date -u +%Y%m%dT%H%M%SZ)-$1.log
+exec > >(tee -a "$LOG") 2>&1
+echo "[migrate64] $1, script $(sha256sum "$0" | cut -c1-12), device $(jq -r .uuid $BOOT/config.json 2>/dev/null), log $LOG"
+trap bundle EXIT
+
+case "$1" in
   check) checks ;;
   prepare) prepare ;;
   commit) commit ;;
-  *) echo "usage: $0 check|prepare|commit" >&2; exit 2 ;;
+  report) report ;;
 esac

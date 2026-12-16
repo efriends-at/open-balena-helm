@@ -10,8 +10,12 @@
 #   rpi3-to-64-api.sh plan     <uuid> --target <dnsTld> [--ca <file>] [--os-version 6.10.24+rev2]
 #   rpi3-to-64-api.sh switch   <uuid> --target <dnsTld> [--ca <file>] [--os-version 6.10.24+rev2]
 #   rpi3-to-64-api.sh rollback <uuid> --target <dnsTld> [--ca <file>] --os-version <32-bit version, e.g. 6.7.7>
+#   rpi3-to-64-api.sh logs     <uuid> --target <dnsTld> [--ca <file>] [--dir <dir>]
 #
 # plan only reads and prints what switch would set (and the current values, for the record).
+# logs downloads the device's log bundle (/mnt/data/migrate64-logs/bundle.tar.gz, refreshed by every run of
+# migrate-rpi3-to-64.sh) through the dashboard's file transfer and unpacks it into <dir>/<device name>_<uuid>/
+# (default dir: ./rpi3-64-logs), together with api.txt (the device in the API now). Repeatable: files are replaced.
 # Login: helmcharts/scripts/login-openbalena.sh <dnsTld> [--ca <ca>]
 set -euo pipefail
 
@@ -19,33 +23,36 @@ die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*" >&2; }
 
 CMD=${1:-}; UUID=${2:-}
-[ -n "$CMD" ] && [ -n "$UUID" ] || die "usage: $0 plan|switch|rollback <uuid> --target <dnsTld> [--ca <file>] [--os-version <v>]"
+[ -n "$CMD" ] && [ -n "$UUID" ] || die "usage: $0 plan|switch|rollback|logs <uuid> --target <dnsTld> [--ca <file>] [--os-version <v>] [--dir <dir>]"
 shift 2
-TLD=""; CA=""; OS_VERSION=""
+TLD=""; CA=""; OS_VERSION=""; DIR=./rpi3-64-logs
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TLD=$2; shift 2 ;;
     --ca) CA=$2; shift 2 ;;
     --os-version) OS_VERSION=$2; shift 2 ;;
+    --dir) DIR=$2; shift 2 ;;
     *) die "unknown option $1" ;;
   esac
 done
 [ -n "$TLD" ] || die "--target <dnsTld> is required"
 case "$CMD" in
   plan|switch) DT=raspberrypi3-64; ARCH=aarch64; OS_VERSION=${OS_VERSION:-6.10.24+rev2} ;;
+  logs) ;;
   rollback) DT=raspberrypi3; ARCH=armv7hf; [ -n "$OS_VERSION" ] || die "rollback needs --os-version (the 32-bit OS, e.g. 6.7.7)" ;;
   *) die "unknown command $CMD" ;;
 esac
-for t in curl jq; do command -v $t >/dev/null || die "$t is required"; done
+for t in curl jq tar; do command -v $t >/dev/null || die "$t is required"; done
 
 DATA_DIR=${TARGET_DATA_DIR:-$HOME/.balena-$TLD}
 [ -s "$DATA_DIR/token" ] || die "not logged in ($DATA_DIR). Run: $(dirname "$0")/login-openbalena.sh $TLD${CA:+ --ca $CA}"
 TOKEN=$(cat "$DATA_DIR/token")
 API=https://api.$TLD/v7
+trap 'rm -f "${BUNDLE:-}" "${TGZ:-}"' EXIT
 CURL=(curl -sS -m 60 -H "Authorization: Bearer $TOKEN")
 if [ -n "$CA" ]; then
   [ -f "$CA" ] || die "CA file $CA not found"
-  BUNDLE=$(mktemp); trap 'rm -f "$BUNDLE"' EXIT
+  BUNDLE=$(mktemp)
   { for f in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do [ -f $f ] && cat $f; done; cat "$CA"; } >"$BUNDLE"
   CURL+=(--cacert "$BUNDLE")
 fi
@@ -68,6 +75,26 @@ one() { # <what> <json array> -> id
 DEV=$(get "device?\$filter=uuid eq '$UUID'&\$select=id,device_name,os_version,supervisor_version,is_online&\$expand=is_of__device_type(\$select=id,slug),should_be_managed_by__release(\$select=id,raw_version),should_be_operated_by__release(\$select=id,raw_version)" | jq -c '.[0] // empty')
 [ -n "$DEV" ] || die "no device $UUID on $TLD"
 DEV_ID=$(jq -r .id <<<"$DEV")
+state() {
+  jq -r '"device   \(.device_name) (id \(.id)), online: \(.is_online), runs \(.os_version) / Supervisor \(.supervisor_version)",
+    "now      type \(.is_of__device_type[0].slug) (\(.is_of__device_type[0].id)), Supervisor release \(.should_be_managed_by__release[0].id // "-") (\(.should_be_managed_by__release[0].raw_version // "-")), OS release \(.should_be_operated_by__release[0].id // "-") (\(.should_be_operated_by__release[0].raw_version // "-"))"' <<<"$DEV"
+}
+
+if [ "$CMD" = logs ]; then
+  name=$(jq -r .device_name <<<"$DEV" | tr -c 'A-Za-z0-9._-' '_' | sed 's/_*$//')
+  out=$DIR/${name}_$UUID
+  TGZ=$(mktemp)
+  code=$("${CURL[@]}" -o "$TGZ" -w '%{http_code}' \
+    "https://admin.$TLD/remote/sftp/download?deviceUuid=$UUID&path=/mnt/data/migrate64-logs/bundle.tar.gz") || die "download failed"
+  [ "$code" = 200 ] || die "download -> HTTP $code: $(head -c 300 "$TGZ") (device online? script run at least once?)"
+  mkdir -p "$out"
+  tar -xzf "$TGZ" -C "$out"
+  { echo "fetched $(date -u +%FT%TZ)"; state; } >"$out/api.txt"
+  info "$(ls "$out" | wc -l | tr -d ' ') files in $out"
+  ls -1 "$out" >&2
+  exit 0
+fi
+
 SUP=$(jq -r '.supervisor_version // empty' <<<"$DEV")
 [ -n "$SUP" ] || die "the device has not reported a Supervisor version yet"
 
@@ -75,8 +102,7 @@ DT_ID=$(one "device type $DT" "$(get "device_type?\$select=id&\$filter=slug eq '
 SUP_REL=$(one "$ARCH-supervisor $SUP" "$(get "release?\$select=id&\$filter=belongs_to__application/any(a:a/slug eq 'balena_os/$ARCH-supervisor') and raw_version eq '$SUP' and status eq 'success'")")
 OS_REL=$(one "balena_os/$DT $OS_VERSION" "$(get "release?\$select=id&\$filter=belongs_to__application/any(a:a/slug eq 'balena_os/$DT') and raw_version eq '$OS_VERSION' and status eq 'success'")")
 
-jq -r '"device   \(.device_name) (id \(.id)), online: \(.is_online), runs \(.os_version) / Supervisor \(.supervisor_version)",
-  "now      type \(.is_of__device_type[0].slug) (\(.is_of__device_type[0].id)), Supervisor release \(.should_be_managed_by__release[0].id // "-") (\(.should_be_managed_by__release[0].raw_version // "-")), OS release \(.should_be_operated_by__release[0].id // "-") (\(.should_be_operated_by__release[0].raw_version // "-"))"' <<<"$DEV"
+state
 echo "$CMD   type $DT ($DT_ID), Supervisor release $SUP_REL ($ARCH $SUP), OS release $OS_REL ($OS_VERSION)"
 
 [ "$CMD" = plan ] && exit 0
