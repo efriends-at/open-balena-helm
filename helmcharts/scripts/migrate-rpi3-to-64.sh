@@ -30,6 +30,9 @@ ROOT_SHA256="b64bd4fcff6335beb16186fdf717b5afad6813945e39986b3053ddafa1e58395"
 # partition layout of the image (sectors of 512 bytes), identical to balenaOS raspberrypi3 devices
 P1_START=8192;  P1_SIZE=81920
 P2_START=90112; P2_SIZE=655360
+# devices flashed with older balenaOS have 312 MiB root partitions: prepare then shrinks a copy of the image's
+# root filesystem (resize2fs) to fit. Smaller partitions are refused.
+MIN_ROOT_SIZE=638976
 
 WORK=/mnt/data/migrate64
 LOGDIR=/mnt/data/migrate64-logs
@@ -72,12 +75,21 @@ checks() {
   case "$ACTIVE_IDX" in 2) INACTIVE_IDX=3;; 3) INACTIVE_IDX=2;; *) die "active root is p$ACTIVE_IDX, expected p2 or p3";; esac
   INACTIVE_DEV=${ACTIVE_DEV%"$ACTIVE_IDX"}$INACTIVE_IDX
   [ -b "$INACTIVE_DEV" ] || die "no block device $INACTIVE_DEV"
-  [ "$(cat /sys/class/block/$(basename "$INACTIVE_DEV")/size)" = "$P2_SIZE" ] || die "inactive partition size differs from the image"
+  TARGET_SIZE=$(cat /sys/class/block/$(basename "$INACTIVE_DEV")/size)
+  [ "$TARGET_SIZE" -ge "$MIN_ROOT_SIZE" ] \
+    || die "inactive partition has $TARGET_SIZE sectors, the 64-bit root needs at least $MIN_ROOT_SIZE (image: $P2_SIZE)"
+  if [ "$TARGET_SIZE" -lt "$P2_SIZE" ]; then
+    ROOT_IMG=rootA64-$TARGET_SIZE.img
+    command -v resize2fs >/dev/null && command -v e2fsck >/dev/null || die "resize2fs/e2fsck missing on this OS"
+    log "inactive partition: $TARGET_SIZE sectors, smaller than the image's $P2_SIZE: root filesystem gets shrunk"
+  else
+    ROOT_IMG=rootA64.img
+  fi
   INACTIVE_LABEL=$(blkid -s LABEL -o value "$INACTIVE_DEV")
   case "$INACTIVE_LABEL" in resin-rootA|resin-rootB) ;; *) die "unexpected label on $INACTIVE_DEV: $INACTIVE_LABEL";; esac
   grep -q "^resin_root_part=$(printf %x "$ACTIVE_IDX")$" $BOOT/resinOS_uEnv.txt \
     || die "resinOS_uEnv.txt does not point at the active partition (update or rollback pending?)"
-  log "active p$ACTIVE_IDX ($ACTIVE_DEV), target p$INACTIVE_IDX ($INACTIVE_DEV, $INACTIVE_LABEL)"
+  log "active p$ACTIVE_IDX ($ACTIVE_DEV), target p$INACTIVE_IDX ($INACTIVE_DEV, $INACTIVE_LABEL, $TARGET_SIZE sectors)"
 }
 
 check_image() {
@@ -113,6 +125,22 @@ prepare() {
     }
   fi
   echo "$ROOT_SHA256  rootA64.img" | sha256sum -c || die "root partition checksum"
+  if [ "$ROOT_IMG" != rootA64.img ] && ! sha256sum -c --status "$ROOT_IMG.sha256" 2>/dev/null; then
+    # same files, owners, modes and xattrs as the official image, only a smaller filesystem (tested: resize2fs
+    # moves directory blocks, file contents stay identical)
+    log "shrinking a copy of the root filesystem to $TARGET_SIZE sectors"
+    rm -f "$ROOT_IMG" "$ROOT_IMG.sha256"
+    dd if=rootA64.img of="$ROOT_IMG.part" bs=1M oflag=direct status=none
+    e2fsck -fy "$ROOT_IMG.part" >/dev/null || [ $? = 1 ] || die "e2fsck before shrink"
+    # -f: resize2fs -P estimates the image's own size as minimum, but 22 MB stay free at 312 MiB
+    resize2fs -f "$ROOT_IMG.part" "${TARGET_SIZE}s" || die "resize2fs"
+    e2fsck -fn "$ROOT_IMG.part" || die "e2fsck after shrink"
+    [ "$(stat -c %s "$ROOT_IMG.part")" = $((TARGET_SIZE*512)) ] || die "shrunk image has an unexpected size"
+    sync
+    mv "$ROOT_IMG.part" "$ROOT_IMG"
+    sha256sum "$ROOT_IMG" > "$ROOT_IMG.sha256"
+  fi
+  [ "$ROOT_IMG" = rootA64.img ] || sha256sum -c "$ROOT_IMG.sha256" || die "shrunk root checksum"
   check_image
   log "backing up the boot partition"
   [ -f boot32-backup.tar ] || tar -C $BOOT -cf boot32-backup.tar --exclude ./rollback-32bit .
@@ -143,6 +171,11 @@ commit() {
   checks
   cd $WORK
   echo "$ROOT_SHA256  rootA64.img" | sha256sum -c || die "run prepare first"
+  local sha=$ROOT_SHA256
+  if [ "$ROOT_IMG" != rootA64.img ]; then
+    sha256sum -c "$ROOT_IMG.sha256" || die "run prepare first ($ROOT_IMG)"
+    sha=$(cut -d' ' -f1 "$ROOT_IMG.sha256")
+  fi
   check_image
   [ -f $RB/.complete ] && [ -f $RB/kernel7.img ] || die "backup $RB incomplete, run prepare"
 
@@ -155,11 +188,11 @@ commit() {
   systemctl stop mnt-sysroot-inactive.automount mnt-sysroot-inactive.mount || true
   umount /mnt/sysroot/inactive 2>/dev/null || true
   if grep -q "^$INACTIVE_DEV " /proc/mounts; then die "$INACTIVE_DEV still mounted"; fi
-  dd if=rootA64.img of="$INACTIVE_DEV" bs=1M oflag=direct conv=fsync status=none
+  dd if="$ROOT_IMG" of="$INACTIVE_DEV" bs=1M oflag=direct conv=fsync status=none
   sync
   echo 3 > /proc/sys/vm/drop_caches
-  echo "$ROOT_SHA256  -" > root.sha256
-  dd if="$INACTIVE_DEV" bs=4M iflag=count_bytes count=$((P2_SIZE*512)) status=none | sha256sum -c root.sha256 \
+  echo "$sha  -" > root.sha256
+  dd if="$INACTIVE_DEV" bs=4M iflag=count_bytes count=$(stat -c %s "$ROOT_IMG") status=none | sha256sum -c root.sha256 \
     || die "read-back checksum of $INACTIVE_DEV differs. Boot partition untouched, device still boots 32-bit."
   [ "$INACTIVE_LABEL" = resin-rootA ] || e2label "$INACTIVE_DEV" "$INACTIVE_LABEL"
   systemctl start mnt-sysroot-inactive.automount || true
