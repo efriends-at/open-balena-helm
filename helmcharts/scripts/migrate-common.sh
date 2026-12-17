@@ -97,27 +97,36 @@ target_service_id() { # <target app id> <service name>
 }
 
 # ---------------------------------------------------------------- release copy
-# release_meta <cloud release id> <target release id>: version, variant, note and release tags as on balenaCloud.
+# release_meta <cloud release id> <target release id>: version, variant, note, dates (created_at, start/end
+# timestamp) and release tags as on balenaCloud.
 # The version (semver) is set; the revision is always counted by the target API per fleet and version (not
 # settable), so 1.0.0+rev302 on balenaCloud becomes 1.0.0+rev1 for the first copy of 1.0.0 in a fleet. The
 # balenaCloud version with its revision is kept in the release tag balena-cloud-version.
 # Repeatable; DRY_RUN=1: only lists. Fixes copies made before (they were all 0.0.0).
 release_meta() {
   local crel=$1 rid=$2 c t sv csv tsv body tags
-  c=$(get cloud "release($crel)?\$select=commit,semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note&\$expand=release_tag(\$select=tag_key,value)" | jq -c '.[0]')
-  t=$(get target "release($rid)?\$select=semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note" | jq -c '.[0]')
+  c=$(get cloud "release($crel)?\$select=commit,semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note,created_at,start_timestamp,end_timestamp&\$expand=release_tag(\$select=tag_key,value)" | jq -c '.[0]')
+  t=$(get target "release($rid)?\$select=semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note,created_at,start_timestamp,end_timestamp" | jq -c '.[0]')
   sv='"\(.semver_major).\(.semver_minor).\(.semver_patch)" + (if (.semver_prerelease // "") != "" then "-" + .semver_prerelease else "" end) + (if (.semver_build // "") != "" then "+" + .semver_build else "" end)'
   csv=$(jq -r "$sv" <<<"$c") tsv=$(jq -r "$sv" <<<"$t")
   body=$(jq -nc --argjson c "$c" --argjson t "$t" --arg csv "$csv" --arg tsv "$tsv" '
     (if $csv != $tsv then {semver: $csv} else {} end)
     + (if ($c.variant // "") != ($t.variant // "") then {variant: ($c.variant // "")} else {} end)
-    + (if $c.note != null and $c.note != $t.note then {note: $c.note} else {} end)')
+    + (if $c.note != null and $c.note != $t.note then {note: $c.note} else {} end)
+    # dates: the release list and "created" show when it was built, not when it was copied
+    + ([("created_at", "start_timestamp", "end_timestamp") as $k
+        | select($c[$k] != null and (($c[$k] | .[0:19]) != (($t[$k] // "") | .[0:19]))) | {($k): $c[$k]}] | add // {})')
   if [ "$body" != "{}" ]; then
+    local what
+    what="$(jq -r 'keys | join(", ")' <<<"$body"): $tsv -> $csv, created $(jq -r '.created_at[0:10]' <<<"$c")"
     if [ -n "${DRY_RUN:-}" ]; then
-      note "~ release $(jq -r '.commit[0:7]' <<<"$c"): $tsv -> $csv (would be set)"
+      note "~ release $(jq -r '.commit[0:7]' <<<"$c") $what (would be set)"
     else
       req target PATCH "release($rid)" "$body" >/dev/null
-      note "~ release $(jq -r '.commit[0:7]' <<<"$c"): $tsv -> $(get target "release($rid)?\$select=raw_version" | jq -r '.[0].raw_version')"
+      t=$(get target "release($rid)?\$select=raw_version,created_at" | jq -c '.[0]')
+      note "~ release $(jq -r '.commit[0:7]' <<<"$c") $what -> $(jq -r '.raw_version + ", created " + .created_at[0:10]' <<<"$t")"
+      [ "$(jq -r '.created_at[0:19]' <<<"$t")" = "$(jq -r '.created_at[0:19]' <<<"$c")" ] \
+        || note "! created_at not taken by the target API (kept: $(jq -r .created_at <<<"$t"))"
     fi
   fi
   tags=$(jq -c --arg v "$csv" '[.release_tag[] | {key: .tag_key, value}]
