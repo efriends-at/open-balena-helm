@@ -187,6 +187,8 @@ supervisorReleaseCompat:
 devicePublicUrls:
   enabled: false
   tagKey: public-url
+  # a request may go this long without any data from the device (apps that work for minutes before they answer)
+  idleTimeoutSeconds: 600
   apiKeySecret: {}
   #  name: openbalena-device-proxy
   #  key: apiKey

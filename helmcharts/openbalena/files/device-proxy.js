@@ -19,6 +19,10 @@ const API_KEY = process.env.API_KEY;
 const TUNNEL_HOST = process.env.TUNNEL_HOST; // vpn.<ns>.svc.cluster.local
 const TUNNEL_PORT = Number(process.env.TUNNEL_PORT || 3128);
 const PORT = Number(process.env.PORT || 8092);
+// tunnel setup (CONNECT through the vpn) must answer within 20 s; after that a request may go quiet up
+// to IDLE_TIMEOUT_SECONDS (device apps that compute for minutes before they answer, e.g. a network scan)
+const CONNECT_TIMEOUT_MS = 20000;
+const IDLE_TIMEOUT_MS = Number(process.env.IDLE_TIMEOUT_SECONDS || 600) * 1000;
 const COOKIE = 'balena_device';
 const UUID_RE = /^\/([0-9a-f]{32}|[0-9a-f]{62})(\/.*)?$/;
 
@@ -50,7 +54,9 @@ async function deviceState(uuid) {
 	return state;
 }
 
-function tunnel(uuid) {
+// idleMs: after setup, close the tunnel when no data moved for that long (0: never, WebSockets; haproxy
+// closes those after 1 h)
+function tunnel(uuid, idleMs) {
 	return new Promise((resolve, reject) => {
 		const s = net.connect(TUNNEL_PORT, TUNNEL_HOST, () => {
 			const auth = Buffer.from(`public-url:${API_KEY}`).toString('base64');
@@ -66,11 +72,15 @@ function tunnel(uuid) {
 			if (status !== '200') { s.destroy(); return reject(new Error(`tunnel ${status || 'invalid response'}`)); }
 			const rest = Buffer.from(buf.slice(end + 4), 'latin1');
 			if (rest.length) s.unshift(rest);
+			connected = true;
+			s.setTimeout(idleMs);
 			resolve(s);
 		};
 		s.on('data', onData);
 		s.once('error', reject);
-		s.setTimeout(20000, () => s.destroy(new Error('tunnel timeout')));
+		let connected = false;
+		s.setTimeout(CONNECT_TIMEOUT_MS);
+		s.on('timeout', () => s.destroy(new Error(connected ? `device idle ${idleMs / 1000} s` : 'tunnel timeout')));
 	});
 }
 
@@ -117,7 +127,7 @@ http
 				res.writeHead(301, { location: `/${r.uuid}/` });
 				return res.end();
 			}
-			const sock = await tunnel(r.uuid);
+			const sock = await tunnel(r.uuid, IDLE_TIMEOUT_MS);
 			const up = http.request({
 				method: req.method,
 				path: r.rest,
@@ -148,7 +158,7 @@ http
 		try {
 			const { r, error } = await prepare(req);
 			if (error || r.bare) return client.end(`HTTP/1.1 ${error ? error[0] : 404} \r\n\r\n`);
-			const sock = await tunnel(r.uuid);
+			const sock = await tunnel(r.uuid, 0);
 			const h = forwardHeaders(req, r);
 			let raw = `${req.method} ${r.rest} HTTP/1.1\r\n`;
 			for (const [k, v] of Object.entries(h)) for (const vv of [].concat(v)) raw += `${k}: ${vv}\r\n`;
