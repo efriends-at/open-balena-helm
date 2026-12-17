@@ -97,6 +97,34 @@ target_service_id() { # <target app id> <service name>
 }
 
 # ---------------------------------------------------------------- release copy
+# release_meta <cloud release id> <target release id>: version, variant, note and release tags as on balenaCloud.
+# The version (semver) is set; the revision is always counted by the target API per fleet and version (not
+# settable), so 1.0.0+rev302 on balenaCloud becomes 1.0.0+rev1 for the first copy of 1.0.0 in a fleet. The
+# balenaCloud version with its revision is kept in the release tag balena-cloud-version.
+# Repeatable; DRY_RUN=1: only lists. Fixes copies made before (they were all 0.0.0).
+release_meta() {
+  local crel=$1 rid=$2 c t sv csv tsv body tags
+  c=$(get cloud "release($crel)?\$select=commit,semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note&\$expand=release_tag(\$select=tag_key,value)" | jq -c '.[0]')
+  t=$(get target "release($rid)?\$select=semver_major,semver_minor,semver_patch,semver_prerelease,semver_build,revision,variant,note" | jq -c '.[0]')
+  sv='"\(.semver_major).\(.semver_minor).\(.semver_patch)" + (if (.semver_prerelease // "") != "" then "-" + .semver_prerelease else "" end) + (if (.semver_build // "") != "" then "+" + .semver_build else "" end)'
+  csv=$(jq -r "$sv" <<<"$c") tsv=$(jq -r "$sv" <<<"$t")
+  body=$(jq -nc --argjson c "$c" --argjson t "$t" --arg csv "$csv" --arg tsv "$tsv" '
+    (if $csv != $tsv then {semver: $csv} else {} end)
+    + (if ($c.variant // "") != ($t.variant // "") then {variant: ($c.variant // "")} else {} end)
+    + (if $c.note != null and $c.note != $t.note then {note: $c.note} else {} end)')
+  if [ "$body" != "{}" ]; then
+    if [ -n "${DRY_RUN:-}" ]; then
+      note "~ release $(jq -r '.commit[0:7]' <<<"$c"): $tsv -> $csv (would be set)"
+    else
+      req target PATCH "release($rid)" "$body" >/dev/null
+      note "~ release $(jq -r '.commit[0:7]' <<<"$c"): $tsv -> $(get target "release($rid)?\$select=raw_version" | jq -r '.[0].raw_version')"
+    fi
+  fi
+  tags=$(jq -c --arg v "$csv" '[.release_tag[] | {key: .tag_key, value}]
+    + (if .revision != null then [{key: "balena-cloud-version", value: ($v + (if ($v | contains("+")) then "." else "+" end) + "rev\(.revision)")}] else [] end)' <<<"$c")
+  upsert release_tag release "$rid" tag_key "$tags"
+}
+
 # copy_release <cloud release id> <target app id> -> target release id on stdout
 # Creates the balenaCloud release in the target fleet like `balena deploy` does (release, services, images, same
 # commit), but copies the images with crane, byte for byte: manifest digests and image IDs stay the same, so devices
@@ -107,7 +135,7 @@ copy_release() {
   rel=$(get cloud "release($crel)?\$select=commit,composition" | jq -c '.[0]')
   commit=$(jq -r .commit <<<"$rel")
   rid=$(get target "release?\$select=id&\$filter=belongs_to__application eq $app and commit eq $(q "$commit") and status eq 'success'" | jq -r '.[0].id // empty')
-  [ -z "$rid" ] || { note "= release ${commit:0:7} exists"; echo "$rid"; return; }
+  [ -z "$rid" ] || { note "= release ${commit:0:7} exists"; release_meta "$crel" "$rid"; echo "$rid"; return; }
   # leftover of an interrupted copy (status running/failed): remove it, then copy again
   for rid in $(get target "release?\$select=id&\$filter=belongs_to__application eq $app and commit eq $(q "$commit") and status ne 'success'" | jq -r '.[].id'); do
     req target DELETE "release($rid)" >/dev/null
@@ -150,6 +178,7 @@ copy_release() {
   done
   req target PATCH "release($rid)" "$(jq -nc --arg t "$(date -u +%FT%TZ)" '{status: "success", end_timestamp: $t}')" >/dev/null
   note "+ release ${commit:0:7} (id $rid)"
+  release_meta "$crel" "$rid"
   # the copy must not move a fleet that already had a release (a fleet tracking latest jumps to it)
   local was now
   was=$(jq -r '.should_be_running__release[0].id // empty' <<<"$prev")

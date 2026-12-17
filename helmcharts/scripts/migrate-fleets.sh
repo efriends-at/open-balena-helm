@@ -13,6 +13,8 @@
 #   --ca <file>           CA bundle for the target (private openBalena CA); system CAs are added
 #   --overwrite           replace fleet variables/tags whose value differs on the target
 #   --no-release-copy     fleets and settings only
+#   --release-meta-only   releases already on the target: version, variant, note and tags as on balenaCloud
+#                         (copies made before had 0.0.0). Copies nothing, changes no fleet or setting.
 #
 # Per balenaCloud fleet:
 #   - creates the fleet on the target (same name and device type) if it is missing. A fleet whose device type the
@@ -33,7 +35,7 @@ die() { echo "error: $*" >&2; exit 1; }
 CMD=$1; shift
 case "$CMD" in plan|sync) ;; *) die "unknown command $CMD" ;; esac
 
-TLD="" ORG="" CLOUD_ORG="" CA="" OVERWRITE=0 COPY_RELEASE=1 DRY_RUN=""
+TLD="" ORG="" CLOUD_ORG="" CA="" OVERWRITE=0 COPY_RELEASE=1 DRY_RUN="" META_ONLY=0
 FLEETS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,12 +46,13 @@ while [ $# -gt 0 ]; do
     --ca) CA=$2; shift 2 ;;
     --overwrite) OVERWRITE=1; shift ;;
     --no-release-copy) COPY_RELEASE=0; shift ;;
+    --release-meta-only) META_ONLY=1; shift ;;
     *) die "unknown option $1" ;;
   esac
 done
 . "$(dirname "$0")/migrate-common.sh"
 [ "$CMD" = plan ] && DRY_RUN=1
-[ "$CMD" = plan ] || [ $COPY_RELEASE = 0 ] || command -v crane >/dev/null || die "crane is required (brew install crane), or pass --no-release-copy"
+[ "$CMD" = plan ] || [ $COPY_RELEASE = 0 ] || [ $META_ONLY = 1 ] || command -v crane >/dev/null || die "crane is required (brew install crane), or pass --no-release-copy"
 
 # ---------------------------------------------------------------- target organization
 if [ -z "$ORG" ]; then
@@ -96,7 +99,9 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
   tapp=$(get target "application?\$select=id,should_track_latest_release&\$filter=app_name eq $(q "$name") and organization eq $T_ORG_ID&\$expand=is_for__device_type(\$select=slug),should_be_running__release(\$select=id,commit)" | jq -c '.[0] // empty')
   T_APP_ID=$(jq -r '.id // empty' <<<"${tapp:-null}")
   ttarget=$(jq -r '.should_be_running__release[0].commit // empty' <<<"${tapp:-null}")
-  if [ -z "$T_APP_ID" ]; then
+  if [ $META_ONLY = 1 ]; then
+    [ -n "$T_APP_ID" ] || { note "- not on the target, skipped"; return 0; }
+  elif [ -z "$T_APP_ID" ]; then
     T_DT_ID=$(get target "device_type?\$select=id&\$filter=slug eq $(q "$dt")" | jq -r '.[0].id // empty')
     [ -n "$T_DT_ID" ] || { note "- device type $dt not offered by the target (contractAllowlist), fleet skipped"; return 2; }
     if [ -n "${DRY_RUN:-}" ]; then
@@ -112,6 +117,7 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
 
   # settings (fleet level); on a fleet that does not exist yet (plan) everything is new
   local env cfg tags svcs
+  [ $META_ONLY = 1 ] || {
   env=$(get cloud "application_environment_variable?\$filter=application eq $cid&\$select=name,value" | jq -c 'map({key:.name,value})')
   cfg=$(get cloud "application_config_variable?\$filter=application eq $cid&\$select=name,value" | jq -c 'map({key:.name,value})')
   tags=$(get cloud "application_tag?\$filter=application eq $cid&\$select=tag_key,value" | jq -c 'map({key:.tag_key,value})')
@@ -135,6 +141,7 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
       upsert service_environment_variable service "$sid" name "$(jq -c --arg s "$svc" '.[] | select(.name == $s) | .vars' <<<"$svcs")"
     done
   fi
+  }
 
   # releases
   [ $COPY_RELEASE = 1 ] || return 0
@@ -150,11 +157,13 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
     id=$(jq -r .id <<<"$r") devices=$(jq -r .devices <<<"$r")
     commit=$(jq -r --arg i "$id" '.[$i] // empty' <<<"$commits")
     [ -n "$commit" ] || { gone=$((gone + 1)) gone_devices=$((gone_devices + devices)); continue; }
-    if [ -n "$T_APP_ID" ] && [ -n "$(get target "release?\$select=id&\$filter=belongs_to__application eq $T_APP_ID and commit eq $(q "$commit") and status eq 'success'" | jq -r '.[0].id // empty')" ]; then
-      have=$((have + 1)); continue
+    local trid=""
+    [ -z "$T_APP_ID" ] || trid=$(get target "release?\$select=id&\$filter=belongs_to__application eq $T_APP_ID and commit eq $(q "$commit") and status eq 'success'" | jq -r '.[0].id // empty')
+    if [ -n "$trid" ]; then
+      have=$((have + 1)); release_meta "$id" "$trid"; continue
     fi
     missing+=("${commit:0:7}")
-    [ -z "${DRY_RUN:-}" ] || continue
+    [ -z "${DRY_RUN:-}" ] && [ $META_ONLY = 0 ] || continue
     note "copy ${commit:0:7} ($devices device(s)$([ "$id" = "$ctarget" ] && echo ", fleet target"))"
     # one failing release (e.g. an old one without digests) must not stop the others
     set +e
@@ -163,7 +172,8 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
     set -e
   done
   [ $gone = 0 ] || note "! $gone release(s) used by $gone_devices device(s) no longer exist on balenaCloud (deleted): those devices get the fleet's release"
-  note "= releases: $have on the target, ${#missing[@]} $([ -n "${DRY_RUN:-}" ] && echo "to copy" || echo copied)${missing[*]+ (${missing[*]})}$([ $failed = 0 ] || echo ", $failed FAILED")"
+  note "= releases: $have on the target, ${#missing[@]} $([ $META_ONLY = 1 ] && echo "not copied (--release-meta-only)" || { [ -n "${DRY_RUN:-}" ] && echo "to copy" || echo copied; })${missing[*]+ (${missing[*]})}$([ $failed = 0 ] || echo ", $failed FAILED")"
+  [ $META_ONLY = 0 ] || return 0
 
   # release target: only for a fleet that has none on the target
   local ccommit
