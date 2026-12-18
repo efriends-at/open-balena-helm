@@ -26,7 +26,7 @@ const start = async (feature) => {
 		import('@balena/pinejs'),
 		import('ipaddr.js'),
 	]);
-	if (typeof feature.events?.on !== 'function' || !sbvrUtils?.api?.resin) {
+	if (typeof feature.events?.on !== 'function' || !sbvrUtils?.api || !permissions?.root) {
 		log('WARN: open-balena-api internals changed, public addresses are not stored');
 		return;
 	}
@@ -42,8 +42,11 @@ const start = async (feature) => {
 			return;
 		}
 		if (stored.get(deviceId) === address) return;
+		// pinejs fills sbvrUtils.api.resin once the api has run its models, after this listener exists
+		const resin = sbvrUtils.api.resin;
+		if (!resin) return;
 		stored.set(deviceId, address);
-		sbvrUtils.api.resin
+		resin
 			.patch({
 				resource: 'device',
 				id: deviceId,
