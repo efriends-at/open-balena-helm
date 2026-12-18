@@ -12,6 +12,10 @@ spec:
   template:
     metadata:
       labels: {{- include "ob.selector" "api" | nindent 8 }}
+      {{- if ne (toString (.Values.api).publicAddress) "false" }}
+      annotations:
+        checksum/public-address: {{ .Files.Get "files/api-public-address.mjs" | sha256sum }}
+      {{- end }}
     spec:
       {{- include "ob.podScheduling" (dict "root" $ "component" "api" "shared" true "replicas" .Values.api.replicas) | nindent 6 }}
       {{- include "ob.hostAliases" . | nindent 6 }}
@@ -53,6 +57,12 @@ spec:
             - -c
             - |
               sed -i 's/^NUM_WORKERS=.*/NUM_WORKERS={{ "{{" }}getenv "NUM_WORKERS"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
+              {{- if ne (toString (.Values.api).publicAddress) "false" }}
+              # api.publicAddress: store the devices' public IP (files/api-public-address.mjs). The api
+              # process only gets the variables of confd's env file, so NODE_OPTIONS goes there.
+              t=/usr/src/app/config/confd/templates/env.tmpl
+              grep -q '^NODE_OPTIONS=' $t || printf '\nNODE_OPTIONS=--import=/usr/src/app/efriends/public-address.mjs\n' >> $t
+              {{- end }}
               # state-patch-v3: count each reported image location once. Supervisor 20.x runs core-next
               # and service-relay from one image (same content hash, two locations); the device maps
               # both to one location, the check saw 2 reported vs 1 matched image and answered 401,
@@ -112,7 +122,11 @@ spec:
             initialDelaySeconds: 20
             periodSeconds: 20
             timeoutSeconds: 15
-          volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            {{- if ne (toString (.Values.api).publicAddress) "false" }}
+            - {name: public-address, mountPath: /usr/src/app/efriends, readOnly: true}
+            {{- end }}
         {{- if ne (toString (.Values.supervisorReleaseCompat).enabled) "false" }}
         # supervisorReleaseCompat: answers GET /v{N}/supervisor_release?$filter=should_manage__device/
         # any(d:d/uuid eq '<uuid>') (balenaOS' update-balena-supervisor) from the device's
@@ -156,7 +170,12 @@ spec:
             periodSeconds: 20
           volumeMounts: {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
         {{- end }}
-      volumes: {{- include "ob.sharedVolume" . | nindent 8 }}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        {{- if ne (toString (.Values.api).publicAddress) "false" }}
+        - name: public-address
+          configMap: {name: openbalena-api-public-address}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

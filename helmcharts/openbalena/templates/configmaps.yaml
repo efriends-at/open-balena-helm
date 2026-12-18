@@ -17,3 +17,14 @@ data:
 {{ .Files.Get "files/certs.json" | indent 4 }}
   keys.json: |
 {{ .Files.Get "files/keys.json" | indent 4 }}
+{{- if ne (toString (.Values.api).publicAddress) "false" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbalena-api-public-address
+  labels: {{- include "ob.labels" . | nindent 4 }}
+data:
+  public-address.mjs: |
+{{ .Files.Get "files/api-public-address.mjs" | indent 4 }}
+{{- end }}

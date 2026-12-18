@@ -66,6 +66,9 @@ spec:
           ports:
             - {name: http, containerPort: 80}
             - {name: https, containerPort: 443}
+            {{- with .Values.haproxy.service.proxyProtocolPort }}
+            - {name: https-proxy, containerPort: {{ . }}}
+            {{- end }}
             - {name: stats, containerPort: 1936}
           readinessProbe:
             tcpSocket: {port: 443}
@@ -100,4 +103,7 @@ spec:
   ports:
     - {name: http, port: {{ .Values.haproxy.service.httpPort }}, targetPort: 80}
     - {name: https, port: {{ .Values.haproxy.service.httpsPort }}, targetPort: 443}
+    {{- with .Values.haproxy.service.proxyProtocolPort }}
+    - {name: https-proxy, port: {{ . }}, targetPort: {{ . }}}
+    {{- end }}
     - {name: stats, port: {{ .Values.haproxy.service.statsPort }}, targetPort: 1936}

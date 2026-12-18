@@ -177,3 +177,14 @@ hostAliases:
 {name: {{ include "ob.secretName" . }}, key: DB_PASSWORD}
 {{- end -}}
 {{- end }}
+
+{{- /* Traefik service entry for haproxy (traefik.yaml): .root, .pp = PROXY protocol port */}}
+{{- define "ob.traefikHaproxyService" -}}
+- name: haproxy
+  {{- if .pp }}
+  port: {{ .root.Values.haproxy.service.proxyProtocolPort }}
+  serversTransport: openbalena-proxy-protocol
+  {{- else }}
+  port: {{ .root.Values.haproxy.service.httpsPort }}
+  {{- end }}
+{{- end }}

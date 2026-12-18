@@ -294,7 +294,7 @@ haproxy:
 - TLS connections for `*.<dnsTld>` are passed through by SNI to openBalena's haproxy, which terminates TLS itself.
 - All **non-TLS** connections on the entrypoint go to openBalena. That is the devices' OpenVPN traffic.
 - Every other hostname stays with Traefik's normal routers. Only one non-TLS catch-all can exist per entrypoint, and
-  openBalena sees Traefik as the client IP.
+  openBalena sees Traefik as the client IP, unless `traefikPassthrough.proxyProtocol` is on (below).
 - No Traefik configuration change is needed. Verified with the Traefik chart 42.3.0 (Traefik v3.7) defaults: a real
   OpenVPN client stayed connected for minutes, and the tunnel → VPN → device path for remote SSH worked.
 
@@ -333,6 +333,15 @@ haproxy:
 
 `dashboardSourceRanges` adds a Traefik TCP IP allowlist for `admin.`/`dashboard.`. Traefik must see real client IPs on
 that entrypoint (PROXY protocol from the load balancer).
+
+**Device public IPs (`traefikPassthrough.proxyProtocol`, `api.publicAddress`).** With `proxyProtocol: true` Traefik
+sends the PROXY protocol (v2, `ServersTransportTCP`) to a second haproxy port (`haproxy.service.proxyProtocolPort`,
+default 8443). The vpn then sees the devices' real IPs, and so does the api (`X-Forwarded-For`), which also rate
+limits per device instead of per Traefik pod. In-cluster clients keep using port 443 without the PROXY protocol.
+Traefik must see the real IPs itself (PROXY protocol from the load balancer on the entrypoint). The open source api
+works each device's IP out on every state poll but never stores it; `api.publicAddress` (default on) loads a small
+listener into the api that writes public (unicast) addresses to the device's `public address`, shown in the
+dashboard, only when they change. Proxy addresses are never written.
 
 **Dashboard SSH / terminal.** The dashboard pins device SSH host keys and refuses devices without a pin
 ("No SSH host-key pin is configured"). Pin per device with `remoteAccess.sshHostKeys`

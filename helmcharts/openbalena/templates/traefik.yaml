@@ -12,6 +12,19 @@ All other TLS traffic on the entrypoint keeps going to Traefik's normal HTTP rou
 {{- /* defaults also apply with `helm upgrade --reuse-values` from older releases */}}
 {{- $entryPoints := default (list "websecure") $tp.entryPoints }}
 {{- $vpn := ternary true $tp.vpn (kindIs "invalid" $tp.vpn) }}
+{{- /* proxyProtocol: Traefik hands the client IP on to haproxy's PROXY protocol port */}}
+{{- $pp := and $tp.proxyProtocol .Values.haproxy.service.proxyProtocolPort }}
+{{- if $pp }}
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransportTCP
+metadata:
+  name: openbalena-proxy-protocol
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  proxyProtocol:
+    version: 2
+---
+{{- end }}
 apiVersion: traefik.io/v1alpha1
 kind: IngressRouteTCP
 metadata:
@@ -21,9 +34,7 @@ spec:
   entryPoints: {{- toYaml $entryPoints | nindent 4 }}
   routes:
     - match: HostSNIRegexp(`^.+\.{{ regexQuoteMeta .Values.dnsTld }}$`)
-      services:
-        - name: haproxy
-          port: {{ .Values.haproxy.service.httpsPort }}
+      services: {{- include "ob.traefikHaproxyService" (dict "root" . "pp" $pp) | nindent 8 }}
   tls:
     passthrough: true
 {{- with $tp.dashboardSourceRanges }}
@@ -51,9 +62,7 @@ spec:
       priority: 10000
       middlewares:
         - name: openbalena-dashboard-allowlist
-      services:
-        - name: haproxy
-          port: {{ $.Values.haproxy.service.httpsPort }}
+      services: {{- include "ob.traefikHaproxyService" (dict "root" $ "pp" $pp) | nindent 8 }}
   tls:
     passthrough: true
 {{- end }}
@@ -70,8 +79,6 @@ spec:
     # HostSNI(`*`) without tls = all NON-TLS connections on the entrypoint (OpenVPN).
     # Only one such catch-all can exist per entrypoint.
     - match: HostSNI(`*`)
-      services:
-        - name: haproxy
-          port: {{ .Values.haproxy.service.httpsPort }}
+      services: {{- include "ob.traefikHaproxyService" (dict "root" . "pp" $pp) | nindent 8 }}
 {{- end }}
 {{- end }}

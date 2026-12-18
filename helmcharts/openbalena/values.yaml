@@ -144,10 +144,13 @@ haproxy:
     httpPort: 80
     httpsPort: 443
     statsPort: 1936
+    # Second entry of the 443 multiplexer that expects the PROXY protocol (v1/v2) from the proxy in
+    # front, see traefikPassthrough.proxyProtocol. Empty = off. In-cluster clients keep using httpsPort.
+    proxyProtocolPort: 8443
   # Share an existing Traefik v3 on its 443 entrypoint instead of a dedicated L4 LoadBalancer
   # (e.g. a single-IP k3s server). Creates IngressRouteTCPs: SNI passthrough for *.<dnsTld>
   # and a non-TLS catch-all for OpenVPN. Keep service.type ClusterIP then.
-  # Client IPs seen by openBalena are Traefik's.
+  # Client IPs seen by openBalena are Traefik's, unless proxyProtocol is on.
   traefikPassthrough:
     enabled: false
     entryPoints: [websecure]
@@ -158,6 +161,10 @@ haproxy:
     # egress IPs. Traefik must see real client IPs (PROXY protocol on the entrypoint). The api
     # stays public: devices and the CLI need it.
     dashboardSourceRanges: []
+    # Send the PROXY protocol (v2) to haproxy's service.proxyProtocolPort, so the vpn and the api
+    # see the devices' real IPs (api.publicAddress, rate limits per device instead of per Traefik
+    # pod). Traefik must see them itself (PROXY protocol from the load balancer on the entrypoint).
+    proxyProtocol: false
 
 # -- Host OS / Supervisor images (balena_os apps) are public images on balenaCloud's registry, but
 #    the Supervisor sends the device's openBalena credentials to every registry -> "unauthorized"
@@ -262,6 +269,10 @@ api:
   # of the NODE: its confd template blanks NUM_WORKERS in production mode, so the chart patches
   # that template line at container start.
   workers: 2
+  # Store each device's public IP ("public address", shown in the dashboard) from its state polls.
+  # The open source api works the IP out but never stores it. Only public addresses are written:
+  # it needs the devices' real client IPs at haproxy (e.g. traefikPassthrough.proxyProtocol).
+  publicAddress: true
 
 redis:
   # Memory cap with eviction of keys that have a TTL (mainly device logs: 1000 lines per device,
