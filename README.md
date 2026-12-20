@@ -533,9 +533,10 @@ Steps, in order:
    into each other in `ca-certificates.crt`. Every file in `/etc/ssl/certs` is still there, but every `curl` on the
    host fails (error 77): `update-balena-supervisor` cannot reach the API (Supervisor updates stall; with a Supervisor
    20 target, core-next loops on its takeover of the legacy 18.x Supervisor) and host SSH fails ("All configured
-   authentication methods failed", the device never fetches `/auth/v1/public-keys`). Check with
-   `openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt >/dev/null` and repair with
-   `update-ca-certificates --fresh`. `migrate-device.sh` serializes its own runs and verifies the bundle before its
+   authentication methods failed", the device never fetches `/auth/v1/public-keys`). A spliced bundle may even parse
+   and only miss roots (curl error 60). Check on the host with `curl -sS -o /dev/null https://api.<domain>/ping` (60
+   or 77 = bad bundle) and by comparing `grep -c 'BEGIN CERTIFICATE'` with the certificates `openssl crl2pkcs7
+   -nocrl -certfile ... | openssl pkcs7 -print_certs -noout` can read; repair with `update-ca-certificates --fresh`. `migrate-device.sh` serializes its own runs and verifies the bundle before its
    reboot (status `done-ca-broken` if it could not repair it).
 
 `api.rootCaOnly` (default `true`) makes generated configs carry only the private root CA in `balenaRootCA`.

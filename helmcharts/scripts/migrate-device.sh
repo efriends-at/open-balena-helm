@@ -296,8 +296,13 @@ CA=/etc/ssl/certs/ca-certificates.crt
 # another update-ca-certificates (extract-balena-ca after os-config join) is still writing the bundle
 ca_busy() { systemctl is-active -q extract-balena-ca.service || ps -eo args 2>/dev/null | grep -q '[u]pdate-ca-certificates'; }
 ca_wait_idle() { _w=0; while ca_busy && [ $_w -lt 90 ]; do sleep 2; _w=$((_w + 1)); done; }
-# the whole bundle parses and is not cut short (Mozilla's store alone has well over 100 roots)
-ca_ok() { [ -s $CA ] && openssl crl2pkcs7 -nocrl -certfile $CA >/dev/null 2>&1 && [ "$(grep -c 'BEGIN CERTIFICATE' $CA)" -ge 100 ]; }
+# every certificate of the bundle parses, it is not cut short (Mozilla's store alone has well over 100 roots), and
+# the API's certificate verifies with it: a spliced bundle can still parse but miss roots (curl 60). curl 60/77 =
+# bad bundle; network errors say nothing about the bundle.
+ca_certs() { grep -c 'BEGIN CERTIFICATE' $CA 2>/dev/null || echo 0; }
+ca_parsed() { openssl crl2pkcs7 -nocrl -certfile $CA 2>/dev/null | openssl pkcs7 -print_certs -noout 2>/dev/null | grep -c '^subject'; }
+ca_tls_ok() { curl -sS -m 15 -o /dev/null "$API/ping" 2>/dev/null; case $? in 60 | 77) return 1 ;; esac; return 0; }
+ca_ok() { [ -s $CA ] && [ "$(ca_certs)" -ge 100 ] && [ "$(ca_parsed)" = "$(ca_certs)" ] && ca_tls_ok; }
 ca_regen() { # rebuild the bundle, never next to another writer
   ca_wait_idle
   update-ca-certificates --fresh >>$D/post-join.log 2>&1
