@@ -529,6 +529,14 @@ Steps, in order:
    Supervisor's `image` rows with those names (Supervisor stopped), as `migrate-device.sh` does before its reboot. Keep a copy of the old `/mnt/boot/config.json` and,
    ideally, an SSH key in `os.sshKeys` for LAN access if something goes wrong. Do not reboot right after the join:
    `update-ca-certificates` must finish first, otherwise `/etc/ssl/certs` stays incomplete and the engine cannot pull.
+   Never run a second `update-ca-certificates` while `extract-balena-ca` still runs: two writers splice certificates
+   into each other in `ca-certificates.crt`. Every file in `/etc/ssl/certs` is still there, but every `curl` on the
+   host fails (error 77): `update-balena-supervisor` cannot reach the API (Supervisor updates stall; with a Supervisor
+   20 target, core-next loops on its takeover of the legacy 18.x Supervisor) and host SSH fails ("All configured
+   authentication methods failed", the device never fetches `/auth/v1/public-keys`). Check with
+   `openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt >/dev/null` and repair with
+   `update-ca-certificates --fresh`. `migrate-device.sh` serializes its own runs and verifies the bundle before its
+   reboot (status `done-ca-broken` if it could not repair it).
 
 `api.rootCaOnly` (default `true`) makes generated configs carry only the private root CA in `balenaRootCA`.
 balenaOS' `os-config` trusts only the first certificate there, and upstream's bundle starts with the intermediate CA.

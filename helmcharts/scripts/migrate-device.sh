@@ -41,8 +41,16 @@
 #      (rolls back to the balenaCloud config if the API stays unreachable for 10 min) -> update-balena-supervisor
 #      -> restarts balenaEngine (reload CAs) -> waits for the new fleet's volumes -> restores the backup
 #      -> waits until the old fleet's containers are gone -> forgets balenaCloud's registry (image names and the
-#      Supervisor's image rows; layers stay) -> reboots the device
+#      Supervisor's image rows; layers stay) -> verifies the host CA bundle (repairs it) -> reboots the device
 #   Progress on the device: /mnt/data/ob-migration/{status,post-join.log}
+#
+# Why the CA bundle check: os-config join makes extract-balena-ca run update-ca-certificates. A second
+# update-ca-certificates at the same time (or one cut short) leaves /etc/ssl/certs/ca-certificates.crt with
+# certificates spliced mid-line, while /etc/ssl/certs still holds every file. The Supervisor (node) does not
+# notice, but every curl on the host fails (error 77): update-balena-supervisor never reaches the API (stuck
+# Supervisor updates, an endless core-next takeover loop with Supervisor 20) and cloud-public-sshkeys returns
+# no keys (host SSH: "All configured authentication methods failed"). The script therefore never runs
+# update-ca-certificates next to another one, and checks that the bundle parses before it reboots.
 #
 # Why the reboot: the Supervisor's first state report on openBalena still lists the balenaCloud app,
 # which openBalena does not know, so the API rejects it (401). The Supervisor then only reports changes,
@@ -284,6 +292,29 @@ D=/mnt/data/ob-migration
 . $D/env
 log() { echo "$(date -u +%FT%TZ) $*" >>$D/post-join.log; }
 st() { echo "$1" >$D/status; log "status: $1"; }
+CA=/etc/ssl/certs/ca-certificates.crt
+# another update-ca-certificates (extract-balena-ca after os-config join) is still writing the bundle
+ca_busy() { systemctl is-active -q extract-balena-ca.service || ps -eo args 2>/dev/null | grep -q '[u]pdate-ca-certificates'; }
+ca_wait_idle() { _w=0; while ca_busy && [ $_w -lt 90 ]; do sleep 2; _w=$((_w + 1)); done; }
+# the whole bundle parses and is not cut short (Mozilla's store alone has well over 100 roots)
+ca_ok() { [ -s $CA ] && openssl crl2pkcs7 -nocrl -certfile $CA >/dev/null 2>&1 && [ "$(grep -c 'BEGIN CERTIFICATE' $CA)" -ge 100 ]; }
+ca_regen() { # rebuild the bundle, never next to another writer
+  ca_wait_idle
+  update-ca-certificates --fresh >>$D/post-join.log 2>&1
+  sync
+}
+ca_ensure() { # $1: where, for the log. 0 = bundle valid (repaired if needed)
+  _n=0
+  while [ $_n -lt 3 ]; do
+    ca_wait_idle
+    ca_ok && return 0
+    log "CA bundle $CA invalid ($1), regenerating"
+    cp -f $CA $D/ca-certificates.crt.invalid 2>/dev/null
+    ca_regen
+    _n=$((_n + 1))
+  done
+  ca_ok
+}
 # Images the device pulled from balenaCloud's registry keep their names there, and the Supervisor's
 # image table keeps rows with those names. For apps that have the same uuid and release on both sides
 # (the Supervisor's own app with core-next/service-relay from Supervisor 20 on) the Supervisor keeps the
@@ -318,7 +349,15 @@ finish() {
   while [ $i -lt 180 ] && [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$OLD)" ]; do sleep 10; i=$((i + 1)); done
   [ $i -lt 180 ] || log "balenaCloud app containers still present after 30 min, rebooting anyway"
   forget_old_registry
-  st done
+  if ca_ensure before-reboot && curl -fsS -m 15 "$API/ping" >/dev/null 2>>$D/post-join.log; then
+    log "CA bundle valid ($(grep -c 'BEGIN CERTIFICATE' $CA) certificates), host curl reaches $API"
+    st done
+  else
+    # the device still runs on openBalena (the Supervisor has its own CAs), but host curl, Supervisor updates
+    # and host SSH do not work until the bundle is rebuilt: update-ca-certificates --fresh on the host
+    log "CA BUNDLE STILL INVALID: host curl, Supervisor updates and host SSH will fail"
+    st done-ca-broken
+  fi
   log "rebooting so the Supervisor reports its full state (OS version, API port) to openBalena"
   sleep 5
   systemctl reboot
@@ -331,8 +370,8 @@ st waiting-api
 ok=0; i=0
 while [ $i -lt 60 ]; do
   if curl -fsS -m 10 "$API/ping" >/dev/null 2>>$D/post-join.log; then ok=1; break; fi
-  # extract-balena-ca's update-ca-certificates can be cut short; redo it
-  if [ $i -eq 3 ] || [ $i -eq 20 ]; then update-ca-certificates --fresh >>$D/post-join.log 2>&1; fi
+  # extract-balena-ca's update-ca-certificates can be cut short; redo it (after it has finished, never next to it)
+  if [ $i -eq 3 ] || [ $i -eq 20 ]; then ca_regen; fi
   sleep 10; i=$((i + 1))
 done
 if [ $ok -ne 1 ]; then
@@ -340,7 +379,8 @@ if [ $ok -ne 1 ]; then
   if os-config join "$(cat $D/config.json.balenacloud)" >>$D/post-join.log 2>&1; then st rolled-back; else st rollback-failed; fi
   exit 1
 fi
-[ "$(ls /etc/ssl/certs | wc -l)" -ge 150 ] || update-ca-certificates --fresh >>$D/post-join.log 2>&1
+# update-balena-supervisor below uses curl with the host bundle
+ca_ensure after-join || log "CA bundle still invalid after join, update-balena-supervisor will fail"
 st switching-supervisor
 update-balena-supervisor >>$D/post-join.log 2>&1 || log "update-balena-supervisor failed (the daily timer retries)"
 # balenaEngine caches the CA store from its first TLS connection: restart so it trusts the new registry
@@ -378,7 +418,7 @@ stage_script() { # sent through balenaCloud SSH: backup, write config, start the
 set -e
 D=/mnt/data/ob-migration
 OLD=$C_APP_ID
-for t in os-config jq systemd-run balena-engine curl; do command -v \$t >/dev/null || { echo "OBM_ERR missing \$t"; exit 1; }; done
+for t in os-config jq systemd-run balena-engine curl openssl; do command -v \$t >/dev/null || { echo "OBM_ERR missing \$t"; exit 1; }; done
 if [ -f \$D/status ]; then case \$(cat \$D/status) in rolled-back|join-failed) ;; *) echo "OBM_ERR previous migration state: \$(cat \$D/status)"; exit 1 ;; esac; fi
 mkdir -p \$D/volumes && chmod 700 \$D
 [ -f \$D/config.json.balenacloud ] || cp /mnt/boot/config.json \$D/config.json.balenacloud
@@ -440,7 +480,8 @@ wait_target() {
       tag_cloud
       note "the device restores its volumes (if any), waits for the balenaCloud app to be removed and then reboots once:"
       note "OS version and Supervisor API (Reboot/Restart in the dashboard) show up after that reboot"
-      note "progress: /mnt/data/ob-migration/status (should end in 'done')"
+      note "progress: /mnt/data/ob-migration/status (should end in 'done'; 'done-ca-broken': run"
+      note "  update-ca-certificates --fresh on the host, see post-join.log)"
       note "the balenaCloud record is left as is: delete it once everything works"
       return
     fi
