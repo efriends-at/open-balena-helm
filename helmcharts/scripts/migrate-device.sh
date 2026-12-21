@@ -90,7 +90,7 @@ MIGRATION_TAG=${MIGRATION_TAG:-migrated-to-openbalena}
 # ---------------------------------------------------------------- read balenaCloud
 read_cloud() {
   info "balenaCloud: device $UUID"
-  C_DEV=$(get cloud "device?\$filter=uuid eq $(q "$UUID")&\$select=id,uuid,device_name,os_version,os_variant,supervisor_version,api_heartbeat_state,is_online&\$expand=belongs_to__application(\$select=id,app_name,slug),is_of__device_type(\$select=slug),is_running__release(\$select=id,commit),is_pinned_on__release(\$select=commit)" | jq -c '.[0] // empty')
+  C_DEV=$(get cloud "device?\$filter=uuid eq $(q "$UUID")&\$select=id,uuid,device_name,note,os_version,os_variant,supervisor_version,api_heartbeat_state,is_online&\$expand=belongs_to__application(\$select=id,app_name,slug),is_of__device_type(\$select=slug),is_running__release(\$select=id,commit),is_pinned_on__release(\$select=commit)" | jq -c '.[0] // empty')
   [ -n "$C_DEV" ] || die "device $UUID not found on balenaCloud (or no access)"
   C_DEV_ID=$(jq -r .id <<<"$C_DEV")
   C_APP_ID=$(jq -r '.belongs_to__application[0].id' <<<"$C_DEV")
@@ -203,7 +203,8 @@ prepare() {
     slug=$(jq -r '.belongs_to__application[0].slug' <<<"$T_DEV")
     [ "$slug" = "$(tr '[:upper:]' '[:lower:]' <<<"$ORG/$FLEET")" ] || die "device already registered on the target in fleet $slug"
   fi
-  req target PATCH "device($T_DEV_ID)" "$(jq -nc --arg n "$DEV_NAME" '{device_name: $n}')" >/dev/null
+  # name and note (openBalena has no custom location fields)
+  req target PATCH "device($T_DEV_ID)" "$(jq -c '{device_name, note}' <<<"$C_DEV")" >/dev/null
   upsert device_environment_variable device "$T_DEV_ID" name "$C_DEV_ENV"
   upsert device_config_variable device "$T_DEV_ID" name "$C_DEV_CFG"
   upsert device_tag device "$T_DEV_ID" tag_key "$C_DEV_TAG"
