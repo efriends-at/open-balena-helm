@@ -432,6 +432,12 @@ need=\$(du -sk /var/lib/docker/volumes/\${OLD}_*/_data 2>/dev/null | awk '{s+=\$
 free=\$(df -Pk /mnt/data | awk 'NR==2 {print \$4}')
 echo "OBM_INFO volumes \${need} KiB, free \${free} KiB"
 [ "\$need" -lt \$((free - 204800)) ] || { echo "OBM_ERR not enough space on /mnt/data"; exit 1; }
+# The backup (app stopped, volumes copied, app started) runs as its own unit: balenaCloud's SSH proxy closes a
+# session after about 60 s without output, and an aborted session must not leave the app stopped. This session only
+# waits for the unit and prints a line every 10 s.
+cat >\$D/backup.sh <<'EOB'
+D=/mnt/data/ob-migration
+. \$D/backup.env
 ids=\$(balena-engine ps -q --filter label=io.balena.app-id=\$OLD)
 [ -n "\$ids" ] && balena-engine stop \$ids >/dev/null
 rc=0
@@ -442,7 +448,16 @@ for v in /var/lib/docker/volumes/\${OLD}_*; do
   echo "OBM_VOL \$n \$(du -sk \$D/volumes/\$n | cut -f1) KiB"
 done
 [ -n "\$ids" ] && balena-engine start \$ids >/dev/null
-[ \$rc = 0 ] || { echo "OBM_ERR volume backup failed"; exit 1; }
+echo \$rc >\$D/backup.rc
+EOB
+echo "OLD=\$OLD" >\$D/backup.env
+rm -f \$D/backup.rc \$D/backup.log
+systemd-run --unit=ob-migration-backup-\$(date +%s) --description="openBalena migration: volume backup" \\
+  /bin/sh -c "sh \$D/backup.sh >\$D/backup.log 2>&1" >/dev/null
+w=0
+while [ ! -f \$D/backup.rc ] && [ \$w -lt 360 ]; do echo OBM_TICK; sleep 10; w=\$((w + 1)); done
+cat \$D/backup.log 2>/dev/null
+[ "\$(cat \$D/backup.rc 2>/dev/null)" = 0 ] || { echo "OBM_ERR volume backup failed or timed out (\$D/backup.log)"; exit 1; }
 printf 'OLD=%s\nNEW=%s\nAPI=%s\n' \$OLD $T_APP_ID $T_API >\$D/env
 echo '$(base64 <"$WORK/target.json" | tr -d '\n')' | base64 -d >\$D/target-config.json
 chmod 600 \$D/target-config.json
@@ -467,7 +482,7 @@ device_stage() {
   script=$(stage_script | base64 | tr -d '\n')
   out=$(printf 'echo %s | base64 -d >/tmp/ob-stage.sh && sh /tmp/ob-stage.sh; rm -f /tmp/ob-stage.sh; exit\n' "$script" \
     | cbalena device ssh "$UUID" 2>&1) || true
-  grep '^OBM_' <<<"$out" | sed 's/^OBM_/    /' >&2 || true
+  grep '^OBM_' <<<"$out" | grep -v '^OBM_TICK' | sed 's/^OBM_/    /' >&2 || true
   grep -q '^OBM_STARTED' <<<"$out" || { echo "$out" | tail -20 >&2; die "device stage failed, nothing was changed on the device's config"; }
 }
 
