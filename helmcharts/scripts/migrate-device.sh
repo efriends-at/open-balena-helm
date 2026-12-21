@@ -348,12 +348,30 @@ forget_old_registry() {
     balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
   done
 }
+# The Supervisor's own app and the host app have the same uuid on balenaCloud and openBalena but another app id.
+# Their networks (<app uuid>_default, label io.balena.app-id = balenaCloud id) then differ from the target only in
+# that label: the Supervisor loops on "Trying to create network with name: default, but a network with that name
+# and a different configuration already exists". Remove every Supervisor network that is not the new fleet's
+# (Supervisor stopped by forget_old_registry); the Supervisor creates the ones its target needs.
+forget_old_networks() {
+  for n in $(balena-engine network ls -q --filter label=io.balena.supervised); do
+    id=$(balena-engine network inspect -f '{{index .Labels "io.balena.app-id"}}' "$n" 2>/dev/null)
+    [ "$id" = "$NEW" ] && continue
+    name=$(balena-engine network inspect -f '{{.Name}}' "$n" 2>/dev/null)
+    if balena-engine network rm "$n" >>$D/post-join.log 2>&1; then
+      log "removed network $name (app id $id)"
+    else
+      log "could not remove network $name (app id $id), still in use?"
+    fi
+  done
+}
 finish() {
   st waiting-old-app
   i=0
   while [ $i -lt 180 ] && [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$OLD)" ]; do sleep 10; i=$((i + 1)); done
   [ $i -lt 180 ] || log "balenaCloud app containers still present after 30 min, rebooting anyway"
   forget_old_registry
+  forget_old_networks
   if ca_ensure before-reboot && curl -fsS -m 15 "$API/ping" >/dev/null 2>>$D/post-join.log; then
     log "CA bundle valid ($(grep -c 'BEGIN CERTIFICATE' $CA) certificates), host curl reaches $API"
     st done
