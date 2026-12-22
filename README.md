@@ -153,6 +153,28 @@ real hardware, writes the official `raspberrypi3-64` image's root partition to t
 keeps balenaOS' health rollback), `helmcharts/scripts/rpi3-to-64-api.sh` switches device type, Supervisor and OS
 release in one API call. Usage and order: the scripts' headers. No remote recovery if the new OS does not boot.
 
+### An OS update does not start
+
+- **Supervisor 18 does not update the host OS.** Only Supervisor 20 (its `core-next` service) installs the target OS
+  release. On balenaCloud a separate service does this for older Supervisors; openBalena has none. Set the device's
+  Supervisor target to 20.x first.
+- **After three failed attempts the Supervisor stops trying.** The attempt is counted when it starts, so a reboot in
+  the middle (e.g. a changed `RESIN_HOST_CONFIG_*` variable, also one of the fleet) counts too. The counter survives
+  reboots and nothing resets it over time. The dashboard only shows "Idle"; the log of `core-next`
+  (`balena-engine logs <core-next container>` on the host) says `too many failed installs, check device`. The logs of
+  the attempts are in `/mnt/data/balenahup`.
+
+  To start again, set the OS target to the version the device **runs**, wait until the device has applied it (one or
+  two minutes), then set the wanted version again. The Supervisor drops the release's record with its counter and
+  creates a new one. An empty target does not help, it is ignored. (From the source of
+  [balena-io/helios](https://github.com/balena-io/helios), not tried yet.)
+
+  Tested instead, on the host: stop the `core-next` container, set `"install_attempts": 0` in
+  `/mnt/data/docker/volumes/<app id>_state/_data/contents/0/host/releases/<release commit>/hostapp`, start it again.
+- Do not change configuration variables while an update runs. On devices with 512 MB RAM (Raspberry Pi Zero 2 W) the
+  swap was nearly full during an update and one attempt ended in an unexplained reboot; the Supervisor's own retry
+  then succeeded.
+
 ## Configuration
 
 Defaults for every environment are in [`helmcharts/openbalena/values.yaml`](helmcharts/openbalena/values.yaml) and
@@ -485,7 +507,24 @@ such as the Supervisor's own core-next/service-relay from Supervisor 20 on, kept
 balenaCloud names, and openBalena rejected every state report (401). The script waits until the device is online on openBalena and
 runs its release. Progress on the device: `/mnt/data/ob-migration/{status,post-join.log}`. The balenaCloud record is left
 alone apart from the device tag `migrated-to-openbalena` = `<UTC time> <dnsTld>` (key: `MIGRATION_TAG`), set
-once the device is online on openBalena. The device-side part was tested against a simulated device only.
+once the device is online on openBalena. Used on several real devices (32- and 64-bit Raspberry Pi, balenaOS 6.7.7 and
+newer).
+
+- **Device name and note** are copied. openBalena has no custom location fields, so a custom location is lost.
+- **The volume backup runs as its own systemd unit** (`ob-migration-backup-<timestamp>`, output in
+  `/mnt/data/ob-migration/backup.log`): balenaCloud's SSH proxy closes sessions after about a minute without output,
+  which used to abort the backup of larger volumes and left the app stopped. The SSH session only waits and prints a
+  line every 10 s.
+- **Old Supervisor networks** (`<app uuid>_default`) are removed before the reboot. The host OS and Supervisor apps
+  have the same uuid on both sides but another app id, which the network carries as a label. With the old id the
+  Supervisor repeats `Trying to create network with name: default, but a network with that name and a different
+  configuration already exists` every second. Until that reboot the message is expected; a single one right after it
+  is harmless. By hand, on the host:
+
+  ```bash
+  balena-engine network ls -q --filter label=io.balena.supervised | xargs balena-engine network inspect -f '{{.Name}} {{index .Labels "io.balena.app-id"}}'
+  balena-engine network rm <name>   # each one whose app id is not from openBalena
+  ```
 
 Steps, in order:
 
@@ -588,7 +627,8 @@ source IP.
   cluster-internal.
 - Host OS / Supervisor updates: tested with one device (balenaOS 7.4.0 → 7.4.0+rev10, Supervisor 18.2.2 → 20.0.11).
   balenaOS' own updater counted parallel retries as failed installs and refused to reboot after a successful install
-  (`install_attempts` in core-next's state); a manual reboot finished it.
+  (`install_attempts` in core-next's state); a manual reboot finished it. See also
+  [An OS update does not start](#an-os-update-does-not-start).
 - Verified end-to-end with one physical device migrated from balenaCloud (VPN, state reports, release download and
   start, device variables). Freshly provisioned images have not been tested yet.
 
