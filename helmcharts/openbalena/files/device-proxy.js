@@ -77,7 +77,10 @@ function tunnel(uuid, idleMs) {
 			resolve(s);
 		};
 		s.on('data', onData);
-		s.once('error', reject);
+		// stay for the socket's whole life: an error nobody listens to ends the process (reject does nothing
+		// once the tunnel is open; its user has handlers of its own)
+		s.on('error', reject);
+		s.on('close', () => reject(new Error('tunnel closed')));
 		let connected = false;
 		s.setTimeout(CONNECT_TIMEOUT_MS);
 		s.on('timeout', () => s.destroy(new Error(connected ? `device idle ${idleMs / 1000} s` : 'tunnel timeout')));
@@ -155,10 +158,13 @@ http
 		}
 	})
 	.on('upgrade', async (req, client, head) => {
+		// from the start: the browser can be gone before the tunnel is open
+		client.on('error', () => client.destroy());
 		try {
 			const { r, error } = await prepare(req);
 			if (error || r.bare) return client.end(`HTTP/1.1 ${error ? error[0] : 404} \r\n\r\n`);
 			const sock = await tunnel(r.uuid, 0);
+			if (client.destroyed) return sock.destroy();
 			const h = forwardHeaders(req, r);
 			let raw = `${req.method} ${r.rest} HTTP/1.1\r\n`;
 			for (const [k, v] of Object.entries(h)) for (const vv of [].concat(v)) raw += `${k}: ${vv}\r\n`;

@@ -34,8 +34,8 @@ jobs:
         with: {node-version: 22}
       - name: Delta server tests
         run: node --test images/delta/lib.test.mjs
-      - name: Device webhook tests
-        run: node --test helmcharts/tests/device-webhook.test.js
+      - name: Device webhook and device proxy tests
+        run: node --test helmcharts/tests/*.test.js
 
   images:
     needs: lint
