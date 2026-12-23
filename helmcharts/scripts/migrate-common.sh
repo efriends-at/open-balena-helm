@@ -43,8 +43,9 @@ enc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e "s/'/%27/g" -e '
 q() { printf "'%s'" "${1//\'/\'\'}"; } # OData string literal
 
 # req <cloud|target|ui> <METHOD> <path> [json body] -> body on stdout, dies on HTTP >= 400
+# Retried up to 4 times: 429 always (nothing was done), network errors and 5xx only for GET.
 req() {
-  local side=$1 method=$2 path=$3 body=${4:-} base tok out code
+  local side=$1 method=$2 path=$3 body=${4:-} base tok out code try
   local -a extra=()
   case $side in
     cloud) base=$CLOUD_API/v7; tok=$CLOUD_TOKEN ;;
@@ -53,9 +54,13 @@ req() {
   esac
   [ "$side" != cloud ] && [ -n "$CA_BUNDLE" ] && extra+=(--cacert "$CA_BUNDLE")
   [ -n "$body" ] && extra+=(-H 'Content-Type: application/json' --data "$body")
-  out=$(curl -sS -m 60 -X "$method" -H "Authorization: Bearer $tok" ${extra[@]+"${extra[@]}"} \
-    -w $'\n%{http_code}' "$base/$(enc "$path")") || die "$method $side $path failed"
-  code=${out##*$'\n'}
+  for try in 1 2 3 4 5; do
+    if out=$(curl -sS -m 60 -X "$method" -H "Authorization: Bearer $tok" ${extra[@]+"${extra[@]}"} \
+      -w $'\n%{http_code}' "$base/$(enc "$path")"); then code=${out##*$'\n'}; else code=000; fi
+    case $method/$code in */429 | GET/000 | GET/5??) [ $try = 5 ] || { sleep $((try * try * 2)); continue; } ;; esac
+    break
+  done
+  [ "$code" != 000 ] || die "$method $side $path failed"
   out=${out%$'\n'*}
   [ "$code" -lt 400 ] || die "$method $side $path -> HTTP $code: $out"
   printf '%s' "$out"
@@ -94,6 +99,31 @@ upsert() {
 
 target_service_id() { # <target app id> <service name>
   get target "service?\$select=id&\$filter=application eq $1 and service_name eq $(q "$2")" | jq -r '.[0].id // empty'
+}
+
+# ---------------------------------------------------------------- host OS releases
+target_has_os() { # <device type slug> <version>
+  [ "$(get target "release?\$select=id&\$filter=belongs_to__application/any(a:a/slug eq $(q "balena_os/$1")) and raw_version eq $(q "$2")" | jq length)" != 0 ]
+}
+
+# sync_os <version>: the dashboard's BalenaOS sync; runs one sync at a time, so never call it in parallel
+sync_os() {
+  local i st
+  for i in $(seq 1 60); do
+    st=$(req ui GET balena-os/status | jq -r .state)
+    [ "$st" = running ] || break
+    sleep 10
+  done
+  req ui POST balena-os/sync "$(jq -nc --arg v "$1" '{mode: "single", version: $v}')" >/dev/null
+  for i in $(seq 1 180); do
+    sleep 5
+    st=$(req ui GET balena-os/status)
+    case $(jq -r .state <<<"$st") in
+      completed) note "= synced ($(jq -r '"\(.created) created, \(.updated) updated, \(.unchanged) unchanged"' <<<"$st"))"; return ;;
+      failed) die "BalenaOS sync failed: $(jq -r .error <<<"$st")" ;;
+    esac
+  done
+  die "BalenaOS sync did not finish in 15 min"
 }
 
 # ---------------------------------------------------------------- release copy

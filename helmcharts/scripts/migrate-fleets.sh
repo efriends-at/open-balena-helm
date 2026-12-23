@@ -5,6 +5,15 @@
 #
 #   migrate-fleets.sh plan --target <dnsTld> [options]   # read only: what sync would do
 #   migrate-fleets.sh sync --target <dnsTld> [options]
+#   migrate-fleets.sh plan-devices    --fleet <name> --target <dnsTld> [options]   # read only
+#   migrate-fleets.sh prepare-devices --fleet <name> --target <dnsTld> [options]
+#
+# prepare-devices: `sync` of the fleet, then `migrate-device.sh prepare` for each of its devices (register, name, note,
+#   device variables and tags, pin, OS and Supervisor release). openBalena side only: the devices stay on balenaCloud
+#   until `migrate-device.sh run <uuid>`, which prepares again and so also brings settings added since then.
+#   Skipped: devices already on openBalena, already prepared ones (--refresh: again), devices that never
+#   reported an OS or Supervisor version, devices registered in another fleet of the target.
+#   Interrupted or partly failed: run it again, it continues with the missing devices.
 #
 # Options:
 #   --org <handle>        target organization (default: the only one besides balena_os)
@@ -15,6 +24,10 @@
 #   --no-release-copy     fleets and settings only
 #   --release-meta-only   releases already on the target: version, variant, note and tags as on balenaCloud
 #                         (copies made before had 0.0.0). Copies nothing, changes no fleet or setting.
+#   --jobs <n>            prepare-devices: devices at the same time (default 4)
+#   --limit <n>           prepare-devices: at most n devices, to try it or go in batches
+#   --refresh             prepare-devices: also devices that are prepared already
+#   --yes                 prepare-devices: do not ask before preparing the devices
 #
 # Per balenaCloud fleet:
 #   - creates the fleet on the target (same name and device type) if it is missing. A fleet whose device type the
@@ -31,11 +44,11 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -ge 1 ] || { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1; shift
-case "$CMD" in plan|sync) ;; *) die "unknown command $CMD" ;; esac
+case "$CMD" in plan|sync|plan-devices|prepare-devices) ;; *) die "unknown command $CMD" ;; esac
 
-TLD="" ORG="" CLOUD_ORG="" CA="" OVERWRITE=0 COPY_RELEASE=1 DRY_RUN="" META_ONLY=0
+TLD="" ORG="" CLOUD_ORG="" CA="" OVERWRITE=0 COPY_RELEASE=1 DRY_RUN="" META_ONLY=0 JOBS=4 LIMIT=0 REFRESH=0 YES=0 DEVICES=0
 FLEETS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -47,12 +60,24 @@ while [ $# -gt 0 ]; do
     --overwrite) OVERWRITE=1; shift ;;
     --no-release-copy) COPY_RELEASE=0; shift ;;
     --release-meta-only) META_ONLY=1; shift ;;
+    --jobs) JOBS=$2; shift 2 ;;
+    --limit) LIMIT=$2; shift 2 ;;
+    --refresh) REFRESH=1; shift ;;
+    --yes) YES=1; shift ;;
     *) die "unknown option $1" ;;
   esac
 done
+case "$CMD" in
+  *-devices)
+    DEVICES=1
+    [ ${#FLEETS[@]} = 1 ] || die "$CMD needs exactly one --fleet <name>"
+    [ $META_ONLY = 0 ] || die "--release-meta-only is for plan and sync"
+    [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a number"
+    [[ "$LIMIT" =~ ^[0-9]+$ ]] || die "--limit needs a number" ;;
+esac
 . "$(dirname "$0")/migrate-common.sh"
-[ "$CMD" = plan ] && DRY_RUN=1
-[ "$CMD" = plan ] || [ $COPY_RELEASE = 0 ] || [ $META_ONLY = 1 ] || command -v crane >/dev/null || die "crane is required (brew install crane), or pass --no-release-copy"
+case "$CMD" in plan*) DRY_RUN=1 ;; esac
+[ -n "$DRY_RUN" ] || [ $COPY_RELEASE = 0 ] || [ $META_ONLY = 1 ] || command -v crane >/dev/null || die "crane is required (brew install crane), or pass --no-release-copy"
 
 # ---------------------------------------------------------------- target organization
 if [ -z "$ORG" ]; then
@@ -195,6 +220,86 @@ sync_fleet() { # <cloud app json>; returns 2 if the fleet is skipped (device typ
   [ $failed = 0 ]
 }
 
+# ---------------------------------------------------------------- devices of a fleet
+# one device, called by xargs: prints one line (and warnings), leaves ok/<uuid> or failed/<uuid>
+prepare_one='
+  uuid=$1 name=$(cat "$DIR/name/$1")
+  if "$DEVICE_SH" prepare "$@" </dev/null >"$DIR/log/$uuid" 2>&1; then r=ok; else r=failed; fi
+  mv "$DIR/log/$uuid" "$DIR/$r/$uuid"
+  n=$(ls "$DIR/ok" "$DIR/failed" | grep -c "^[0-9a-f]")
+  if [ $r = ok ]; then echo "    [$n/$TOTAL] ok $name $uuid"; grep "^ *!" "$DIR/ok/$uuid" | sed "s/^ */        /"
+  else echo "    [$n/$TOTAL] FAILED $name $uuid: $( (grep "^error:" "$DIR/failed/$uuid" || grep -v "^ *$" "$DIR/failed/$uuid") | tail -1 | cut -c1-300)"; fi
+  exit 0'
+
+prepare_devices() { # <cloud app json>
+  local app=$1 name cid org c t todo n v dt bad ok failed
+  name=$(jq -r .name <<<"$app") cid=$(jq -r .id <<<"$app")
+  export DIR=$WORK/devices
+  mkdir -p "$DIR"/{name,log,ok,failed,shared}
+  info "devices of $name"
+  # files, not variables: thousands of devices exceed the argument limit
+  get cloud "device?\$select=uuid,device_name,os_version,supervisor_version&\$filter=belongs_to__application eq $cid&\$expand=is_of__device_type(\$select=slug)&\$orderby=device_name asc" >"$DIR/cloud.json"
+  # no fleet filter: a device can be registered in another fleet of the target
+  get target "device?\$select=uuid,os_version,api_heartbeat_state&\$expand=belongs_to__application(\$select=slug,app_name),should_be_managed_by__release(\$select=id)" >"$DIR/target.json"
+  # prepared = has a Supervisor target, the last step of migrate-device.sh prepare
+  jq -c --slurpfile t "$DIR/target.json" --arg slug "$(tr '[:upper:]' '[:lower:]' <<<"$ORG/$name")" --argjson refresh $REFRESH '
+    ($t[0] | map({key: .uuid, value: .}) | from_entries) as $t
+    | map(. + {dt: .is_of__device_type[0].slug, os: ((.os_version // "") | sub("^balenaOS "; "")), t: $t[.uuid]}
+      | .state = (if .t != null and (.t.os_version != null or .t.api_heartbeat_state != "unknown") then "moved"
+          elif .t != null and .t.belongs_to__application[0].slug != $slug then "other"
+          elif .os == "" or (.supervisor_version // "") == "" then "noversion"
+          elif .t != null and (.t.should_be_managed_by__release | length) > 0 and $refresh == 0 then "prepared"
+          else "todo" end))' "$DIR/cloud.json" >"$DIR/all.json"
+  c() { jq --arg s "$1" 'map(select(.state == $s)) | length' "$DIR/all.json"; }
+  note "$(jq length "$DIR/all.json") on balenaCloud: $(c todo) to prepare, $(c prepared) prepared already, $(c moved) already on openBalena, $(c noversion) without OS/Supervisor version, $(c other) in another fleet of the target"
+  jq -r '.[] | select(.state == "noversion" or .state == "other") | "    - skipped: \(.device_name) \(.uuid) (\(if .state == "other" then "registered in " + .t.belongs_to__application[0].slug else "never reported a version" end))"' "$DIR/all.json" >&2
+  jq -c --argjson l "$LIMIT" 'map(select(.state == "todo")) | if $l > 0 then .[:$l] else . end' "$DIR/all.json" >"$DIR/todo.json"
+  todo=$(jq length "$DIR/todo.json")
+  [ "$LIMIT" = 0 ] || note "limited to $todo device(s) (--limit)"
+  [ "$todo" -gt 0 ] || return 0
+
+  # host OS releases, one sync per version (all device types)
+  get target "release?\$select=raw_version&\$filter=belongs_to__application/any(a:startswith(a/slug,'balena_os/'))&\$expand=belongs_to__application(\$select=slug)" \
+    | jq -c 'map("\(.belongs_to__application[0].slug | sub("^balena_os/"; "")) \(.raw_version)")' >"$DIR/os.json"
+  jq -r --slurpfile h "$DIR/os.json" '($h[0] | map({key: ., value: 1}) | from_entries) as $h | map(select($h["\(.dt) \(.os)"] == null) | .os) | group_by(.)[] | "\(.[0]) \(length)"' "$DIR/todo.json" >"$DIR/os-missing"
+  if [ -n "$DRY_RUN" ]; then
+    while read -r v n; do note "+ balenaOS $v would be synced ($n device(s))"; done <"$DIR/os-missing"
+    return 0
+  fi
+  if [ $YES != 1 ]; then
+    { : </dev/tty; } 2>/dev/null || die "no terminal to ask on: pass --yes"
+    read -r -p "Prepare $todo device(s) of $name on $TLD now (they stay on balenaCloud)? [y/N] " v </dev/tty || v=""
+    [ "$v" = y ] || [ "$v" = Y ] || die "aborted"
+  fi
+  while read -r v n; do
+    info "BalenaOS sync of $v ($n device(s))"
+    # a version the catalog no longer has must not stop the others; its devices fail below, before they are registered
+    (sync_os "$v") </dev/null || note "! balenaOS $v could not be synced"
+  done <"$DIR/os-missing"
+  : >"$DIR/uuids"
+  while IFS=$'\t' read -r v dt n name; do
+    printf '%s' "$name" >"$DIR/name/$v"
+    if grep -q "^$(sed 's/[.]/\\./g' <<<"$n") " "$DIR/os-missing" && ! target_has_os "$dt" "$n"; then
+      echo "error: balenaOS $n for $dt could not be synced" >"$DIR/failed/$v"
+      note "FAILED $name $v: balenaOS $n for $dt is not on the target"
+    else
+      echo "$v" >>"$DIR/uuids"
+    fi
+  done < <(jq -r '.[] | [.uuid, .dt, .os, .device_name] | @tsv' "$DIR/todo.json")
+
+  info "preparing $(wc -l <"$DIR/uuids" | tr -d ' ') device(s), $JOBS at a time"
+  local -a opts=(--target "$TLD" --org "$ORG" --fleet-synced "$DIR/shared")
+  [ -z "$CA" ] || opts+=(--ca "$CA")
+  [ $OVERWRITE = 0 ] || opts+=(--overwrite)
+  [ $COPY_RELEASE = 1 ] || opts+=(--no-release-copy)
+  export TOTAL=$todo DEVICE_SH
+  DEVICE_SH=$(cd "$(dirname "$0")" && pwd)/migrate-device.sh
+  xargs -P "$JOBS" -I '{}' bash -c "$prepare_one" prepare '{}' "${opts[@]}" <"$DIR/uuids" >&2
+  ok=$(find "$DIR/ok" -type f | wc -l | tr -d ' ') failed=$(find "$DIR/failed" -type f | wc -l | tr -d ' ')
+  info "$ok device(s) prepared, $failed failed"
+  [ "$failed" = 0 ]
+}
+
 # ---------------------------------------------------------------- main
 failed=() skipped=()
 for ((k = 0; k < $(jq length <<<"$C_APPS"); k++)); do
@@ -209,6 +314,13 @@ for ((k = 0; k < $(jq length <<<"$C_APPS"); k++)); do
     2) skipped+=("$(jq -r .name <<<"$a")") ;;
     *) failed+=("$(jq -r .name <<<"$a")") ;;
   esac
+  [ $DEVICES = 1 ] && [ $rc != 2 ] || continue
+  # also after an error above (e.g. one release that cannot be copied): only its devices fail then
+  set +e
+  (set -e; trap - EXIT; prepare_devices "$a")
+  rc=$?
+  set -e
+  [ $rc = 0 ] || [ ${#failed[@]} -gt 0 ] || failed+=("$(jq -r .name <<<"$a")")
 done
 echo >&2
 [ ${#skipped[@]} = 0 ] || info "skipped (device type not offered by the target): ${skipped[*]}"

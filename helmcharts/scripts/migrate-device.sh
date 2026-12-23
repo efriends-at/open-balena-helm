@@ -15,6 +15,9 @@
 #   --overwrite        overwrite variables/tags that already exist on the target with another value
 #   --no-release-copy  do not copy the device's release; the device gets the target fleet's release
 #   --yes              do not ask before touching the device (run)
+#   --fleet-synced <dir>  internal, used by `migrate-fleets.sh prepare-devices` (prepare every device of a fleet):
+#                      fleet, releases and OS releases are there already, only the device itself is prepared.
+#                      <dir> is shared by the parallel calls (lock, Supervisor release ids)
 #
 # Logins (separate CLI data directories, so both stay logged in):
 #   helmcharts/scripts/login-cloud.sh
@@ -63,12 +66,12 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -ge 2 ] || { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 2 ] || { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1 UUID=$2; shift 2
 case "$CMD" in plan|prepare|run|status|render) ;; *) die "unknown command $CMD" ;; esac
 [[ "$UUID" =~ ^[0-9a-f]{32}$|^[0-9a-f]{62}$ ]] || die "pass the full device UUID (32 or 62 hex characters)"
 
-TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0 COPY_RELEASE=1
+TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0 COPY_RELEASE=1 SYNCED=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TLD=$2; shift 2 ;;
@@ -79,9 +82,11 @@ while [ $# -gt 0 ]; do
     --overwrite) OVERWRITE=1; shift ;;
     --no-release-copy) COPY_RELEASE=0; shift ;;
     --yes) YES=1; shift ;;
+    --fleet-synced) SYNCED=$2; shift 2 ;;
     *) die "unknown option $1" ;;
   esac
 done
+[ -z "$SYNCED" ] || { [ "$CMD" = prepare ] && [ -d "$SYNCED" ]; } || die "--fleet-synced is for prepare, with an existing directory"
 [ -z "$SSH_KEY" ] || [ -f "$SSH_KEY" ] || die "SSH key $SSH_KEY not found"
 
 MIGRATION_TAG=${MIGRATION_TAG:-migrated-to-openbalena}
@@ -105,10 +110,14 @@ read_cloud() {
   FLEET=${FLEET:-$C_APP_NAME}
 
   local id=$C_APP_ID did=$C_DEV_ID
-  C_APP_ENV=$(get cloud "application_environment_variable?\$filter=application eq $id&\$select=name,value" | jq -c 'map({key:.name,value})')
-  C_APP_CFG=$(get cloud "application_config_variable?\$filter=application eq $id&\$select=name,value" | jq -c 'map({key:.name,value})')
-  C_APP_TAG=$(get cloud "application_tag?\$filter=application eq $id&\$select=tag_key,value" | jq -c 'map({key:.tag_key,value})')
-  C_SVC_ENV=$(get cloud "service_environment_variable?\$filter=service/any(s:s/application eq $id)&\$select=name,value&\$expand=service(\$select=service_name)" | jq -c 'map({service:.service[0].service_name,key:.name,value})')
+  if [ -n "$SYNCED" ]; then
+    C_APP_ENV="[]" C_APP_CFG="[]" C_APP_TAG="[]" C_SVC_ENV="[]"
+  else
+    C_APP_ENV=$(get cloud "application_environment_variable?\$filter=application eq $id&\$select=name,value" | jq -c 'map({key:.name,value})')
+    C_APP_CFG=$(get cloud "application_config_variable?\$filter=application eq $id&\$select=name,value" | jq -c 'map({key:.name,value})')
+    C_APP_TAG=$(get cloud "application_tag?\$filter=application eq $id&\$select=tag_key,value" | jq -c 'map({key:.tag_key,value})')
+    C_SVC_ENV=$(get cloud "service_environment_variable?\$filter=service/any(s:s/application eq $id)&\$select=name,value&\$expand=service(\$select=service_name)" | jq -c 'map({service:.service[0].service_name,key:.name,value})')
+  fi
   C_DEV_ENV=$(get cloud "device_environment_variable?\$filter=device eq $did&\$select=name,value" | jq -c 'map({key:.name,value})')
   C_DEV_CFG=$(get cloud "device_config_variable?\$filter=device eq $did&\$select=name,value" | jq -c 'map({key:.name,value})')
   C_DEV_TAG=$(get cloud "device_tag?\$filter=device eq $did&\$select=tag_key,value" | jq -c 'map({key:.tag_key,value})')
@@ -179,7 +188,10 @@ prepare() {
   upsert application_config_variable application "$T_APP_ID" name "$C_APP_CFG"
   upsert application_tag application "$T_APP_ID" tag_key "$C_APP_TAG"
 
-  if [ $COPY_RELEASE = 1 ] && [ -n "$C_RUN_COMMIT" ]; then
+  if [ $COPY_RELEASE = 1 ] && [ -n "$C_RUN_COMMIT" ] && [ -n "$SYNCED" ]; then
+    # never copied here: parallel copies of one release would remove each other's unfinished copy
+    [ -n "$T_RUN_REL_ID" ] || die "release ${C_RUN_COMMIT:0:7} is not on the target (copy failed?)"
+  elif [ $COPY_RELEASE = 1 ] && [ -n "$C_RUN_COMMIT" ]; then
     T_RUN_REL_ID=$(copy_release "$C_RUN_REL_ID" "$T_APP_ID")
     T_REL=$(get target "application($T_APP_ID)?\$select=id&\$expand=should_be_running__release(\$select=commit)" | jq -r '.[0].should_be_running__release[0].commit // empty')
   fi
@@ -223,37 +235,48 @@ prepare() {
   done
 
   # host OS release the device reports (else every state report is rejected with 401)
-  local have
-  have=$(get target "release?\$select=id&\$filter=belongs_to__application/any(a:a/slug eq $(q "balena_os/$DT")) and raw_version eq $(q "$OS_VERSION")" | jq length)
-  if [ "$have" = 0 ]; then
+  if target_has_os "$DT" "$OS_VERSION"; then
+    note "= balenaOS $OS_VERSION release exists"
+  elif [ -n "$SYNCED" ]; then
+    die "balenaOS $OS_VERSION is not on the target"
+  else
     info "BalenaOS sync of $OS_VERSION (dashboard)"
     sync_os "$OS_VERSION"
-  else
-    note "= balenaOS $OS_VERSION release exists"
   fi
   # Supervisor target = running version: creates the Supervisor release and switches the image name
   info "Supervisor target $SUP_VERSION"
-  req ui POST device-supervisor-target "$(jq -nc --argjson d "$T_DEV_ID" --arg v "$SUP_VERSION" '{deviceId: $d, version: $v}')" >/dev/null
+  if [ -n "$SYNCED" ]; then
+    supervisor_target_shared
+  else
+    supervisor_target
+  fi
   note "= Supervisor target set"
 }
 
-sync_os() {
-  local i st
-  for i in $(seq 1 60); do
-    st=$(req ui GET balena-os/status | jq -r .state)
-    [ "$st" = running ] || break
-    sleep 10
-  done
-  req ui POST balena-os/sync "$(jq -nc --arg v "$1" '{mode: "single", version: $v}')" >/dev/null
-  for i in $(seq 1 180); do
-    sleep 5
-    st=$(req ui GET balena-os/status)
-    case $(jq -r .state <<<"$st") in
-      completed) note "= synced ($(jq -r '"\(.created) created, \(.updated) updated, \(.unchanged) unchanged"' <<<"$st"))"; return ;;
-      failed) die "BalenaOS sync failed: $(jq -r .error <<<"$st")" ;;
-    esac
-  done
-  die "BalenaOS sync did not finish in 15 min"
+supervisor_target() {
+  req ui POST device-supervisor-target "$(jq -nc --argjson d "$T_DEV_ID" --arg v "$SUP_VERSION" '{deviceId: $d, version: $v}')" >/dev/null
+}
+
+# Many devices: the dashboard looks up and creates the Supervisor release only for the first device of a device type
+# and version, one call at a time. The others get the same release id directly.
+supervisor_target_shared() {
+  local f=$SYNCED/supervisor-$DT-$SUP_VERSION w=0 rc=0
+  if [ ! -s "$f" ]; then
+    until mkdir "$SYNCED/lock" 2>/dev/null; do
+      w=$((w + 1)); [ $w -lt 900 ] || die "waited 15 min for another Supervisor release"
+      sleep 1
+    done
+    if [ ! -s "$f" ]; then
+      (supervisor_target
+       get target "device($T_DEV_ID)?\$select=id&\$expand=should_be_managed_by__release(\$select=id)" \
+         | jq -er '.[0].should_be_managed_by__release[0].id' >"$f.new" && mv "$f.new" "$f") || rc=$?
+      rmdir "$SYNCED/lock"
+      [ $rc = 0 ] || die "Supervisor $SUP_VERSION could not be set as target"
+      return 0
+    fi
+    rmdir "$SYNCED/lock"
+  fi
+  req target PATCH "device($T_DEV_ID)" "{\"should_be_managed_by__release\":$(cat "$f")}" >/dev/null
 }
 
 # record the migration on the balenaCloud device (tag), never fatal
@@ -539,7 +562,14 @@ case "$CMD" in
     read_cloud; read_target; summary
     echo "plan only, nothing changed" >&2 ;;
   prepare)
-    read_cloud; read_target; summary; prepare
+    read_cloud; read_target
+    if [ -n "$SYNCED" ]; then
+      [ -n "$T_APP_ID" ] || die "fleet $ORG/$FLEET is not on the target"
+      jq -e '. == null or (.os_version == null and .api_heartbeat_state == "unknown")' <<<"${T_DEV:-null}" >/dev/null \
+        || die "device is already on openBalena, left alone"
+      prepare; exit 0
+    fi
+    summary; prepare
     info "prepared. Next: $0 run $UUID --target $TLD ..." ;;
   run)
     read_cloud; read_target; summary
