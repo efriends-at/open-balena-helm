@@ -269,6 +269,11 @@ api:
   # of the NODE: its confd template blanks NUM_WORKERS in production mode, so the chart patches
   # that template line at container start.
   workers: 2
+  # Heap limit of each worker in MB (node's --max-old-space-size). Without it node derives the limit
+  # from the pod's memory limit for EVERY worker (about half of it each), so several workers
+  # together can outgrow the pod and get OOMKilled. A worker needs about 200 MB on top of its heap:
+  # keep workers x (maxOldSpaceMb + 200) + 100 below resources.api.limits.memory. 0 = node's default.
+  maxOldSpaceMb: 512
   # Store each device's public IP ("public address", shown in the dashboard) from its state polls.
   # The open source api works the IP out but never stores it. Only public addresses are written:
   # it needs the devices' real client IPs at haproxy (e.g. traefikPassthrough.proxyProtocol).

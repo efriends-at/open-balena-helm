@@ -57,11 +57,19 @@ spec:
             - -c
             - |
               sed -i 's/^NUM_WORKERS=.*/NUM_WORKERS={{ "{{" }}getenv "NUM_WORKERS"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
+              {{- $nodeOptions := list }}
               {{- if ne (toString (.Values.api).publicAddress) "false" }}
-              # api.publicAddress: store the devices' public IP (files/api-public-address.mjs). The api
-              # process only gets the variables of confd's env file, so NODE_OPTIONS goes there.
+              {{- $nodeOptions = append $nodeOptions "--import=/usr/src/app/efriends/public-address.mjs" }}
+              {{- end }}
+              {{- with int (.Values.api).maxOldSpaceMb }}
+              {{- $nodeOptions = append $nodeOptions (printf "--max-old-space-size=%d" .) }}
+              {{- end }}
+              {{- with $nodeOptions }}
+              # The api process only gets the variables of confd's env file, so NODE_OPTIONS goes there:
+              # api.publicAddress stores the devices' public IP (files/api-public-address.mjs),
+              # api.maxOldSpaceMb caps the heap of each worker.
               t=/usr/src/app/config/confd/templates/env.tmpl
-              grep -q '^NODE_OPTIONS=' $t || printf '\nNODE_OPTIONS=--import=/usr/src/app/efriends/public-address.mjs\n' >> $t
+              grep -q '^NODE_OPTIONS=' $t || printf '\nNODE_OPTIONS=%s\n' '{{ join " " . }}' >> $t
               {{- end }}
               # state-patch-v3: count each reported image location once. Supervisor 20.x runs core-next
               # and service-relay from one image (same content hash, two locations); the device maps

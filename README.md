@@ -404,6 +404,7 @@ The defaults fit a few hundred devices. For more, scale the parts that hold one 
 api:
   replicas: 2          # stateless; heartbeats, log subscriptions and queues live in redis
   workers: 3
+  maxOldSpaceMb: 1024  # heap per worker; workers x (heap + 200) + 100 must fit the memory limit below
 db:
   poolSize: 6          # per api worker: replicas x workers x poolSize connections
   connectionLimit: 55  # optional: the DB user's limit; rendering fails if the api could exceed it
@@ -416,7 +417,7 @@ redis:
   maxmemory: 2gb       # device logs: 1000 lines per device, ~0.3 MB; evicted first when full
   persistence: false   # no snapshot forks of a large, constantly changing dataset
 resources:             # raise the memory limits to match (redis: maxmemory + ~50 %)
-  api:   {requests: {cpu: 500m, memory: 1Gi},    limits: {cpu: "3", memory: 2Gi}}
+  api:   {requests: {cpu: 500m, memory: 2Gi},    limits: {cpu: "3", memory: 4Gi}}
   vpn:   {requests: {cpu: 500m, memory: 1Gi},    limits: {cpu: "4", memory: 2Gi}}
   redis: {requests: {cpu: 100m, memory: 1536Mi}, limits: {cpu: "1", memory: 3Gi}}
 ```
