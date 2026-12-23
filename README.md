@@ -147,9 +147,10 @@ The dashboard can only queue Host OS updates for **Supervisor 19+**. For older S
 target ≥ 19 on the device. See [OS_AND_SUPERVISOR_UPDATES.md](https://github.com/ob-community/open-balena-ui/blob/main/OS_AND_SUPERVISOR_UPDATES.md)
 for the dashboard side.
 
-**Raspberry Pi 3 from 32 to 64-bit (experimental).** A Host OS update cannot change the architecture.
+**Raspberry Pi 3 and Zero 2 W from 32 to 64-bit (experimental).** A Host OS update cannot change the architecture.
 `helmcharts/scripts/migrate-rpi3-to-64.sh` does it in place on the device (`check` / `prepare` / `commit`: checks the
-real hardware, writes the official `raspberrypi3-64` image's root partition to the inactive slot and its boot files,
+real hardware, writes the root partition of the official image for it, `raspberrypi3-64` or `raspberrypi0-2w-64`, to
+the inactive slot and its boot files, pauses Supervisor 20's own OS updater until the reboot,
 keeps balenaOS' health rollback), `helmcharts/scripts/rpi3-to-64-api.sh` switches device type, Supervisor and OS
 release in one API call. Usage and order: the scripts' headers. No remote recovery if the new OS does not boot.
 

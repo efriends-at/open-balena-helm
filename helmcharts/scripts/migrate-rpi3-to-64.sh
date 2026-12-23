@@ -1,5 +1,6 @@
 #!/bin/bash
-# Experimental: move a balenaOS raspberrypi3 (32-bit, armv7hf) device to raspberrypi3-64 (aarch64) in place,
+# Experimental: move a device running balenaOS raspberrypi3 (32-bit, armv7hf) to 64-bit (aarch64) in place: a Raspberry
+# Pi 3 B/B+ to raspberrypi3-64, a Zero 2 W (its 32-bit OS is raspberrypi3 too) to raspberrypi0-2w-64,
 # without reflashing and without running any aarch64 code on the 32-bit OS (which is why a regular host OS
 # update cannot do it: hostapp-update runs the new OS's hooks, aarch64 binaries, on the armv7 kernel).
 #
@@ -23,11 +24,22 @@
 #    If the new OS does not boot at all there is NO remote rollback: SD card to a PC, see rollback-32bit/README.txt.
 set -euo pipefail
 
-VERSION="6.10.24+rev2"
-URL="https://api.balena-cloud.com/download?deviceType=raspberrypi3-64&version=6.10.24%2Brev2&fileType=.gz"
-GZ_SHA256="66d9ea7436aed65d3f12ca870647ba8b0c792cd765d8058c65ccc2b51184fbbd"
-ROOT_SHA256="b64bd4fcff6335beb16186fdf717b5afad6813945e39986b3053ddafa1e58395"
-# partition layout of the image (sectors of 512 bytes), identical to balenaOS raspberrypi3 devices
+# the 64-bit image for the hardware (see checks): device type, version, checksums of the download and its root partition
+image_for() { # <raspberrypi3-64|raspberrypi0-2w-64>
+  DT64=$1
+  case "$DT64" in
+    raspberrypi3-64)
+      VERSION="6.10.24+rev2"
+      GZ_SHA256="66d9ea7436aed65d3f12ca870647ba8b0c792cd765d8058c65ccc2b51184fbbd"
+      ROOT_SHA256="b64bd4fcff6335beb16186fdf717b5afad6813945e39986b3053ddafa1e58395" ;;
+    raspberrypi0-2w-64)
+      VERSION="6.10.24+rev1"
+      GZ_SHA256="8ebe46adcf43455b1477d540047351d12f189a33ce80404a87df5d83a1db2586"
+      ROOT_SHA256="52c9642011f132bc691cd60eeaa864c371ca1bee5f97d82026896c1dfaa2bd99" ;;
+  esac
+  URL="https://api.balena-cloud.com/download?deviceType=$DT64&version=${VERSION/+/%2B}&fileType=.gz"
+}
+# partition layout of the images (sectors of 512 bytes), identical to balenaOS raspberrypi3 devices
 P1_START=8192;  P1_SIZE=81920
 P2_START=90112; P2_SIZE=655360
 # devices flashed with older balenaOS have 312 MiB root partitions: prepare then shrinks a copy of the image's
@@ -52,15 +64,19 @@ checks() {
   REVISION=$(awk '/^Revision/ {print $3}' /proc/cpuinfo)
   log "hardware: $MODEL (revision $REVISION)"
   case "$MODEL" in
-    "Raspberry Pi 3 Model B Plus"*) DTB=bcm2710-rpi-3-b-plus.dtb ;;
-    "Raspberry Pi 3 Model B Rev"*)  DTB=bcm2710-rpi-3-b.dtb ;;
-    *) die "hardware is not a Raspberry Pi 3 Model B/B+ ($MODEL): this script only handles those" ;;
+    "Raspberry Pi 3 Model B Plus"*) DTB=bcm2710-rpi-3-b-plus.dtb; image_for raspberrypi3-64 ;;
+    "Raspberry Pi 3 Model B Rev"*)  DTB=bcm2710-rpi-3-b.dtb; image_for raspberrypi3-64 ;;
+    "Raspberry Pi Zero 2 W Rev"*)   DTB=bcm2710-rpi-zero-2.dtb; image_for raspberrypi0-2w-64 ;;
+    *) die "hardware is not a Raspberry Pi 3 Model B/B+ or Zero 2 W ($MODEL): this script only handles those" ;;
   esac
-  # new-style revision codes of the Pi 3 B (a02082, a22082, a32082, a52082, a22083) and 3 B+ (a020d3, a020d4)
-  case "$REVISION" in
-    a02082|a22082|a32082|a52082|a22083|a020d3|a020d4) ;;
+  # new-style revision codes: Pi 3 B (a02082, a22082, a32082, a52082, a22083), 3 B+ (a020d3, a020d4), Zero 2 W (902120)
+  case "$DT64/$REVISION" in
+    raspberrypi3-64/a02082|raspberrypi3-64/a22082|raspberrypi3-64/a32082|raspberrypi3-64/a52082) ;;
+    raspberrypi3-64/a22083|raspberrypi3-64/a020d3|raspberrypi3-64/a020d4) ;;
+    raspberrypi0-2w-64/902120) ;;
     *) die "unknown revision code $REVISION for $MODEL" ;;
   esac
+  log "64-bit image for it: $DT64 $VERSION"
   # --- the running OS ---
   [ "$(uname -m)" = armv7l ] || die "kernel is $(uname -m), expected armv7l (already 64-bit?)"
   grep -q '^SLUG="raspberrypi3"$' /etc/os-release || die "running OS is not balenaOS raspberrypi3: $(grep ^SLUG /etc/os-release)"
@@ -94,17 +110,17 @@ checks() {
 
 check_image() {
   mkdir -p $WORK/boot64; mountpoint -q $WORK/boot64 || mount -o loop,ro $WORK/boot64.img $WORK/boot64
-  jq -e '.slug=="raspberrypi3-64"' $WORK/boot64/device-type.json >/dev/null || die "image boot files are not raspberrypi3-64"
+  jq -e --arg s "$DT64" '.slug==$s' $WORK/boot64/device-type.json >/dev/null || die "image boot files are not $DT64"
   [ -f $WORK/boot64/kernel8.img ] || die "no kernel8.img in the image"
   [ -f "$WORK/boot64/$DTB" ] || die "the 64-bit image has no $DTB for this hardware ($MODEL)"
-  log "image: raspberrypi3-64 $VERSION, has $DTB"
+  log "image: $DT64 $VERSION, has $DTB"
 }
 
 prepare() {
   checks
   mkdir -p $WORK; cd $WORK
   if ! echo "$GZ_SHA256  image.img.gz" | sha256sum -c --status 2>/dev/null; then
-    log "downloading raspberrypi3-64 $VERSION"
+    log "downloading $DT64 $VERSION"
     curl -fSL --retry 5 -o image.img.gz.part "$URL"
     mv image.img.gz.part image.img.gz
   fi
@@ -167,6 +183,27 @@ EOF2
   log "prepare done. Free on boot: $(df -h $BOOT | awk 'NR==2{print $4}')"
 }
 
+# Supervisor 20 has more parts than the balena_supervisor service: its container core-next installs host OS releases by
+# itself. If it saw the new device type in the API before the reboot, it would write to the inactive root partition, the
+# one commit has just written. Paused, not stopped: a stopped container might not come back after the reboot.
+PAUSED=""
+stop_supervisor() {
+  local n
+  for n in $(balena-engine ps --format '{{.Names}}' | grep -E '^(core-next|service-relay)_' || true); do
+    balena-engine pause "$n" >/dev/null || die "could not pause $n"
+    PAUSED="$PAUSED $n"
+  done
+  [ -z "$PAUSED" ] || log "paused until the reboot:$PAUSED"
+  systemctl stop update-balena-supervisor.timer balena-supervisor || true
+}
+# commit failed before it touched the boot path: the device goes on as before
+resume_supervisor() {
+  local n
+  for n in $PAUSED; do balena-engine unpause "$n" >/dev/null; done
+  systemctl start balena-supervisor update-balena-supervisor.timer
+  log "nothing switched, Supervisor started again"
+}
+
 commit() {
   checks
   cd $WORK
@@ -180,7 +217,8 @@ commit() {
   [ -f $RB/.complete ] && [ -f $RB/kernel7.img ] || die "backup $RB incomplete, run prepare"
 
   log "stopping the Supervisor"
-  systemctl stop update-balena-supervisor.timer balena-supervisor || true
+  RESUME=1
+  stop_supervisor
 
   # 1. inactive root partition. A failure here leaves the device booting 32-bit as before.
   log "writing root partition to $INACTIVE_DEV"
@@ -206,10 +244,11 @@ commit() {
     cp "boot64/$f" "$BOOT/$f.new" && mv "$BOOT/$f.new" "$BOOT/$f"
   done
   for f in $CRITICAL; do cp "boot64/$f" "$BOOT/$f.new"; done
-  jq -c '.deviceType="raspberrypi3-64"' $BOOT/config.json > $BOOT/config.json.new
+  jq -c --arg s "$DT64" '.deviceType=$s' $BOOT/config.json > $BOOT/config.json.new
   printf 'resin_root_part=%x\nupgrade_available=1\n' "$INACTIVE_IDX" > $BOOT/resinOS_uEnv.txt.new
   sync -f $BOOT
 
+  RESUME=0
   # 3. rollback breadcrumbs, as hook 80-rollback writes them during a HUP
   log "rollback breadcrumbs"
   touch /mnt/state/rollback-health-breadcrumb /mnt/state/rollback-altboot-breadcrumb
@@ -231,7 +270,7 @@ commit() {
   sync -f $BOOT
   [ ! -e $BOOT/kernel7.img ] && [ -f $BOOT/kernel8.img ] || die "unexpected kernel files on $BOOT"
   log "commit done: $(tr '\n' ' ' < $BOOT/resinOS_uEnv.txt)"
-  log "Next: switch the device in the API, then reboot."
+  log "Next: switch the device in the API to $DT64, OS $VERSION (rpi3-to-64-api.sh switch), then reboot."
 }
 
 # state of the device, at the end of every run (and all of `report`)
@@ -266,6 +305,7 @@ report() {
 bundle() {
   local rc=$?
   set +e
+  [ "$rc" = 0 ] || [ "${RESUME:-0}" = 0 ] || resume_supervisor
   snapshot
   echo "----- exit code $rc"
   sync
