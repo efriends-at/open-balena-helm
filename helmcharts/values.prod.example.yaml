@@ -47,6 +47,12 @@ devicePublicUrls:
   enabled: false
   apiKeySecret: {name: openbalena-device-proxy, key: apiKey}
 
+# Webhook when devices go offline, come back or are in an error state (README "Device webhook")
+deviceWebhook:
+  enabled: false
+  url: https://backend.example.com/balena/status
+  apiKeySecret: {name: openbalena-device-proxy, key: apiKey}
+
 # Device types offered by the api and the dashboard's OS sync (with their arch/family/manufacturer)
 contractAllowlist: ""
 

@@ -396,6 +396,80 @@ publicTls:
   hosts: [admin, api, devices]
 ```
 
+**Device webhook (`deviceWebhook`).** openBalena has no hook for devices that go offline. The core chart can run a small
+service that reads the state of all devices from the api every minute and POSTs an event to `deviceWebhook.url`:
+
+| Event | When (times: `afterSeconds`) |
+|---|---|
+| `device.disconnected` | neither VPN nor heartbeat for 15 minutes |
+| `device.reconnected` | back for 2 minutes, only after a reported `device.disconnected` |
+| `device.degraded` | reachable in part for 30 minutes: only the VPN or only the heartbeat works |
+| `device.update_failed` | release update aborted or rejected for 15 minutes |
+| `device.recovered` | end of a reported `degraded` or `update_failed` (see `condition`) |
+| `outage.started`, `outage.ended` | many devices at once (`outage`): probably the server or the network, so one event instead of one per device. Devices still affected at the end are then reported one by one |
+
+```yaml
+deviceWebhook:
+  enabled: true
+  url: https://backend.example.com/balena/status
+  apiKeySecret: {name: openbalena-device-proxy, key: apiKey}      # an admin's api key, as for devicePublicUrls
+  signingSecret: {name: openbalena-device-webhook, key: secret}   # optional
+  excludeFleets: [retired]
+```
+
+```json
+{
+  "id": "5f0c…", "type": "device.reconnected", "condition": "disconnected",
+  "since": "2026-12-23T12:01:00.000Z", "until": "2026-12-23T13:01:00.000Z", "durationSeconds": 3600,
+  "device": {
+    "id": 12, "uuid": "7d1f…", "name": "device-12", "fleet": {"id": 10, "name": "fleet-a", "slug": "org/fleet-a"},
+    "status": "operational", "vpnConnected": true, "heartbeat": "online", "updateStatus": "done"
+  }
+}
+```
+
+| Field | |
+|---|---|
+| `id` | the same when an event is sent again |
+| `type` | the event, see above |
+| `condition` | `disconnected`, `degraded` or `update_failed`: what began or ended |
+| `since` | when the condition began (UTC) |
+| `until`, `durationSeconds` | only in events that end something (`reconnected`, `recovered`, `outage.ended`) |
+| `device` | not in `outage.*`. The state at the time of the event: `status` is the api's `overall_status` (`operational`, `disconnected`, `reduced-functionality`, ...), `heartbeat` is `online`, `timeout`, `offline` or `unknown`, `updateStatus` can be null |
+| `devices` | only in `outage.*`: number of devices affected, in `outage.ended` those still affected |
+
+```json
+{"id": "a41b…", "type": "outage.started", "condition": "disconnected", "since": "2026-12-23T12:01:00.000Z", "devices": 42}
+```
+
+The request is a POST with `content-type: application/json` and `x-openbalena-timestamp` (Unix seconds). With
+`signingSecret`, `x-openbalena-signature` is `sha256=` and the hex HMAC-SHA256 of `<x-openbalena-timestamp>.<body>`.
+2xx means delivered, 404 is ignored, everything else is sent again with every check. An event can arrive twice in
+rare cases, with the same `id`. What was reported is kept in Redis; on the very first start, devices that are offline
+already are not reported.
+
+The settings, and the environment variables the chart passes to the service (`files/device-webhook.js`):
+
+| `deviceWebhook.` | Default | Variable |
+|---|---|---|
+| `url` | required | `WEBHOOK_URL` |
+| `apiKeySecret` `{name, key}` | required, key `apiKey` | `API_KEY` |
+| `signingSecret` `{name, key}` | none, key `secret` | `WEBHOOK_SECRET` |
+| `events` | all | `EVENTS` (comma-separated) |
+| `fleets` | all | `FLEETS` (names or slugs, comma-separated) |
+| `excludeFleets` | none | `EXCLUDE_FLEETS` (same) |
+| `intervalSeconds` | 60 (at least 10) | `INTERVAL_SECONDS` |
+| `afterSeconds.disconnected` | 900 | `DISCONNECTED_AFTER_SECONDS` |
+| `afterSeconds.degraded` | 1800 | `DEGRADED_AFTER_SECONDS` |
+| `afterSeconds.updateFailed` | 900 | `UPDATE_FAILED_AFTER_SECONDS` |
+| `afterSeconds.recovered` | 120 | `RECOVERED_AFTER_SECONDS` |
+| `outage.minDevices` | 10 | `OUTAGE_MIN_DEVICES` |
+| `outage.minPercent` | 20 | `OUTAGE_MIN_PERCENT` |
+| `outage.windowSeconds` | 600 | `OUTAGE_WINDOW_SECONDS` |
+
+The chart sets `API_URL`, `REDIS_HOST` and `NODE_EXTRA_CA_CERTS` itself. `REDIS_PORT` (6379) and `PORT` (8093, health
+check) have defaults in the service.
+
 ## Many devices (thousands)
 
 The defaults fit a few hundred devices. For more, scale the parts that hold one connection per device:
@@ -488,6 +562,9 @@ helmcharts/scripts/migrate-fleets.sh sync --target <dnsTld> --ca <ca> [--cloud-o
 helmcharts/scripts/migrate-device.sh plan    <uuid> --target <dnsTld> --ca <ca>   # read-only
 helmcharts/scripts/migrate-device.sh prepare <uuid> --target <dnsTld> --ca <ca>   # fleet, vars, tags, release copy, OS/Supervisor releases
 helmcharts/scripts/migrate-device.sh run     <uuid> --target <dnsTld> --ca <ca> [--ssh-key ~/.ssh/id_rsa.pub]
+# prepare every device of a fleet (openBalena side only)
+helmcharts/scripts/migrate-fleets.sh plan-devices    --fleet <name> --target <dnsTld> --ca <ca>   # read-only
+helmcharts/scripts/migrate-fleets.sh prepare-devices --fleet <name> --target <dnsTld> --ca <ca> [--limit 10] [--jobs 4]
 ```
 
 `migrate-fleets.sh sync` prepares whole fleets and can be run again at any time while devices are moved: it creates
@@ -497,6 +574,13 @@ service variables and tags. It never changes the release target of a fleet that 
 values that differ on openBalena (listed; `--overwrite` replaces them) and deletes nothing. Releases that balenaCloud
 has deleted cannot be copied; `plan` counts the devices that still run them (they get the fleet's release).
 `migrate-device.sh prepare` does the same per device (its fleet's settings, its release) plus the device itself.
+
+`migrate-fleets.sh prepare-devices` runs `sync` for one fleet and then prepares all its devices, `--jobs` at a time
+(default 4). The devices stay on balenaCloud until `migrate-device.sh run <uuid>`, which is still per device. It skips
+devices that are already on openBalena, prepared before (`--refresh` prepares them again), registered in another fleet
+there, or that never reported an OS or Supervisor version. Failed devices are listed; run it again to continue with
+what is missing. Settings added on balenaCloud after the preparation arrive with `run`; values changed since then are
+kept as prepared unless `--overwrite` is given.
 
 `run` backs up config.json and the app's volumes to `/mnt/data/ob-migration` on the device, joins it, rolls back to
 balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the

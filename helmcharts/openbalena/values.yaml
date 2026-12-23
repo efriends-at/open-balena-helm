@@ -200,6 +200,43 @@ devicePublicUrls:
   #  name: openbalena-device-proxy
   #  key: apiKey
 
+# -- Webhook for device outages: POSTs a JSON event to `url` when a device is offline, back again or in an
+#    error state (openBalena has no such hook). Events and payload: README "Device webhook".
+#    A 404 of the receiver is ignored, other errors are retried with every check until delivered.
+deviceWebhook:
+  enabled: false
+  url: ""                       # e.g. https://backend.example.com/balena/status or http://<service>.<namespace>.svc.cluster.local:3000/...
+  # api key that may read the devices (a named key of an admin; the one of devicePublicUrls will do)
+  apiKeySecret: {}
+  #  name: openbalena-device-proxy
+  #  key: apiKey
+  # optional: signs the requests (HMAC-SHA256, header x-openbalena-signature)
+  signingSecret: {}
+  #  name: openbalena-device-webhook
+  #  key: secret
+  events:
+    - device.disconnected
+    - device.reconnected        # only after a reported device.disconnected
+    - device.degraded           # reachable in part: only the VPN or only the heartbeat works
+    - device.update_failed      # release update aborted or rejected
+    - device.recovered          # end of degraded / update_failed
+    - outage.started            # many devices at once: one event instead of one per device
+    - outage.ended
+  fleets: []                    # names or slugs; empty = all
+  excludeFleets: []
+  intervalSeconds: 60
+  # a condition is reported once it has lasted this long, its end once it has been gone for `recovered`
+  afterSeconds:
+    disconnected: 900
+    degraded: 1800
+    updateFailed: 900
+    recovered: 120
+  # an outage: at least minDevices and minPercent of the devices, all within windowSeconds
+  outage:
+    minDevices: 10
+    minPercent: 20
+    windowSeconds: 600
+
 # -- Delta updates (delta.<dnsTld>). openBalena itself has no delta server.
 #    stub (default): haproxy answers "no delta available" (HTTP 200, empty name), so host OS updates and
 #    Supervisor delta downloads fall back to regular pulls instead of failing on a 404.
@@ -319,4 +356,5 @@ resources:
   cert-manager: {requests: {cpu: 10m,  memory: 96Mi},  limits: {memory: 192Mi}}
   balena-ca:    {requests: {cpu: 10m,  memory: 64Mi},  limits: {memory: 128Mi}}
   delta:        {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}   # only with delta.server
+  device-webhook: {requests: {cpu: 10m, memory: 96Mi}, limits: {memory: 192Mi}}   # only with deviceWebhook
   init:         {requests: {cpu: 10m,  memory: 32Mi},  limits: {memory: 64Mi}}

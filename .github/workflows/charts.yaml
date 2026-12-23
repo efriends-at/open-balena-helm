@@ -23,7 +23,8 @@ jobs:
                 echo "::group::$chart with $values (delta.server.enabled=$delta)"
                 helm lint "$chart" -f "$values" --set dnsTld=openbalena.example.com --set delta.server.enabled=$delta
                 helm template ob "$chart" -n openbalena -f "$values" --set dnsTld=openbalena.example.com \
-                  --set delta.server.enabled=$delta > /dev/null
+                  --set delta.server.enabled=$delta --set deviceWebhook.enabled=$delta \
+                  --set deviceWebhook.url=https://backend.example.com/status > /dev/null
                 echo "::endgroup::"
               done
             done
@@ -32,6 +33,8 @@ jobs:
         with: {node-version: 22}
       - name: Delta server tests
         run: node --test images/delta/lib.test.mjs
+      - name: Device webhook tests
+        run: node --test helmcharts/tests/device-webhook.test.js
 
   images:
     needs: lint

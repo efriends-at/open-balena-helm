@@ -1,0 +1,80 @@
+{{- $dw := .Values.deviceWebhook | default dict }}
+{{- if $dw.enabled }}
+{{- if not $dw.url }}{{ fail "deviceWebhook.url is required" }}{{ end }}
+{{- if not (($dw.apiKeySecret).name) }}{{ fail "deviceWebhook.apiKeySecret.name is required (a Secret with an admin's api key)" }}{{ end }}
+{{- /*
+Webhook for device outages (see files/device-webhook.js). One pod only: two would report everything twice.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbalena-device-webhook
+  labels: {{- include "ob.labels" . | nindent 4 }}
+data:
+  device-webhook.js: |
+{{ .Files.Get "files/device-webhook.js" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: device-webhook
+  labels: {{- include "ob.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  {{- include "ob.strategy" 1 | nindent 2 }}
+  selector:
+    matchLabels: {{- include "ob.selector" "device-webhook" | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ob.selector" "device-webhook" | nindent 8 }}
+      annotations:
+        checksum/script: {{ .Files.Get "files/device-webhook.js" | sha256sum }}
+    spec:
+      {{- include "ob.podScheduling" (dict "root" $ "component" "device-webhook" "shared" true) | nindent 6 }}
+      {{- include "ob.hostAliases" . | nindent 6 }}
+      initContainers: {{- include "ob.waitForCerts" . | nindent 8 }}
+      containers:
+        - name: device-webhook
+          # reuses the api image for node and its redis client (no extra image)
+          image: {{ .Values.images.api }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- include "ob.resources" (dict "root" $ "component" "device-webhook") | nindent 10 }}
+          command: [node, /app/device-webhook.js]
+          env:
+            - {name: API_URL, value: {{ printf "https://api.%s" .Values.dnsTld | quote }}}
+            - {name: REDIS_HOST, value: {{ printf "redis.%s.svc.cluster.local" .Release.Namespace | quote }}}
+            - {name: WEBHOOK_URL, value: {{ $dw.url | quote }}}
+            - {name: EVENTS, value: {{ join "," $dw.events | quote }}}
+            - {name: FLEETS, value: {{ join "," $dw.fleets | quote }}}
+            - {name: EXCLUDE_FLEETS, value: {{ join "," $dw.excludeFleets | quote }}}
+            - {name: INTERVAL_SECONDS, value: {{ $dw.intervalSeconds | int | quote }}}
+            - {name: DISCONNECTED_AFTER_SECONDS, value: {{ $dw.afterSeconds.disconnected | int | quote }}}
+            - {name: DEGRADED_AFTER_SECONDS, value: {{ $dw.afterSeconds.degraded | int | quote }}}
+            - {name: UPDATE_FAILED_AFTER_SECONDS, value: {{ $dw.afterSeconds.updateFailed | int | quote }}}
+            - {name: RECOVERED_AFTER_SECONDS, value: {{ $dw.afterSeconds.recovered | int | quote }}}
+            - {name: OUTAGE_MIN_DEVICES, value: {{ $dw.outage.minDevices | int | quote }}}
+            - {name: OUTAGE_MIN_PERCENT, value: {{ $dw.outage.minPercent | int | quote }}}
+            - {name: OUTAGE_WINDOW_SECONDS, value: {{ $dw.outage.windowSeconds | int | quote }}}
+            - {name: NODE_EXTRA_CA_CERTS, value: /certs/ca-bundle.pem}
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: {{ $dw.apiKeySecret.name }}, key: {{ $dw.apiKeySecret.key | default "apiKey" }}}}
+            {{- with $dw.signingSecret }}
+            - name: WEBHOOK_SECRET
+              valueFrom: {secretKeyRef: {name: {{ .name }}, key: {{ .key | default "secret" }}}}
+            {{- end }}
+          ports: [{name: http, containerPort: 8093}]
+          readinessProbe:
+            httpGet: {path: /, port: 8093}
+            periodSeconds: 20
+          livenessProbe:
+            httpGet: {path: /, port: 8093}
+            initialDelaySeconds: 60
+            periodSeconds: 60
+          volumeMounts:
+            {{- include "ob.sharedVolumeMounts" . | nindent 12 }}
+            - {name: script, mountPath: /app, readOnly: true}
+      volumes:
+        {{- include "ob.sharedVolume" . | nindent 8 }}
+        - name: script
+          configMap: {name: openbalena-device-webhook}
+{{- end }}
