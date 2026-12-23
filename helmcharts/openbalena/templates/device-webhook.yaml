@@ -43,6 +43,8 @@ spec:
           env:
             - {name: API_URL, value: {{ printf "https://api.%s" .Values.dnsTld | quote }}}
             - {name: REDIS_HOST, value: {{ printf "redis.%s.svc.cluster.local" .Release.Namespace | quote }}}
+            # set explicitly: Kubernetes' own REDIS_PORT for the redis Service is tcp://<ip>:6379
+            - {name: REDIS_PORT, value: "6379"}
             - {name: WEBHOOK_URL, value: {{ $dw.url | quote }}}
             - {name: EVENTS, value: {{ join "," $dw.events | quote }}}
             - {name: FLEETS, value: {{ join "," $dw.fleets | quote }}}

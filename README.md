@@ -467,8 +467,8 @@ The settings, and the environment variables the chart passes to the service (`fi
 | `outage.minPercent` | 20 | `OUTAGE_MIN_PERCENT` |
 | `outage.windowSeconds` | 600 | `OUTAGE_WINDOW_SECONDS` |
 
-The chart sets `API_URL`, `REDIS_HOST` and `NODE_EXTRA_CA_CERTS` itself. `REDIS_PORT` (6379) and `PORT` (8093, health
-check) have defaults in the service.
+The chart sets `API_URL`, `REDIS_HOST`, `REDIS_PORT` and `NODE_EXTRA_CA_CERTS` itself. `PORT` (8093, health check) has a
+default in the service.
 
 ## Many devices (thousands)
 
