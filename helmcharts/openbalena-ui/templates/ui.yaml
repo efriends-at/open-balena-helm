@@ -155,6 +155,11 @@ spec:
             - {name: OPEN_BALENA_OS_REGISTRY_HOST, value: {{ .Values.osUpdates.registryHost | default (printf "registry2.%s" $tld) | quote }}}
             - {name: OPEN_BALENA_OS_METADATA_URL, value: {{ default (printf "http://ui.%s.svc.cluster.local" .Release.Namespace) .Values.osUpdates.metadataUrl | quote }}}
             {{- end }}
+            {{- with (.Values.rollouts).apiKeySecret }}
+            - name: OPEN_BALENA_ROLLOUT_API_KEY
+              valueFrom: {secretKeyRef: {name: {{ .name }}, key: {{ .key | default "apiKey" }}}}
+            - {name: OPEN_BALENA_ROLLOUT_BUCKET, value: {{ $.Values.osUpdates.metadataBucket | quote }}}
+            {{- end }}
             {{- with .Values.contractAllowlist }}
             - {name: CONTRACT_ALLOWLIST, value: {{ . | quote }}}
             {{- end }}

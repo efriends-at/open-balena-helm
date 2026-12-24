@@ -104,6 +104,15 @@ deviceImages:
   # Empty = osUpdates catalog default, https://api.balena-cloud.com
   sourceUrl: ""
 
+# -- Rollouts (fleet page of the efriends-at dashboard fork, newer than 0.10.39): update the devices of a
+#    fleet to a release a few at a time. The dashboard server goes on with a rollout while nobody is
+#    signed in, so it needs an api key that may change the fleets (a named key of an admin; the one of
+#    devicePublicUrls will do). Without it rollouts are off. Their state is kept in osUpdates.metadataBucket.
+rollouts:
+  apiKeySecret: {}
+  #  name: openbalena-device-proxy
+  #  key: apiKey
+
 # -- extra env for the ui container (see open-balena-ui README)
 extraEnv: []
 

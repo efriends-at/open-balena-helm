@@ -25,7 +25,8 @@ jobs:
                 helm template ob "$chart" -n openbalena -f "$values" --set dnsTld=openbalena.example.com \
                   --set delta.server.enabled=$delta --set deviceWebhook.enabled=$delta \
                   --set deviceWebhook.url=https://backend.example.com/status \
-                  --set deviceWebhook.apiKeySecret.name=device-webhook > /dev/null
+                  --set deviceWebhook.apiKeySecret.name=device-webhook \
+                  --set rollouts.apiKeySecret.name=rollouts > /dev/null
                 echo "::endgroup::"
               done
             done

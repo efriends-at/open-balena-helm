@@ -2,6 +2,6 @@ apiVersion: v2
 name: openbalena-ui
 description: Community dashboard for openBalena (ob-community/open-balena-ui + open-balena-postgrest)
 type: application
-version: 0.2.0
+version: 0.2.1
 appVersion: "0.10.3"
 home: https://github.com/ob-community/open-balena-ui

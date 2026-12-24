@@ -397,6 +397,18 @@ publicTls:
   hosts: [admin, api, devices]
 ```
 
+**Rollouts (`rollouts`, ui chart).** The fleet page of the dashboard fork can update the devices of a fleet to a release
+a few at a time (tab "Rollouts"). The dashboard server does this on its own, also while nobody is signed in, so it needs
+an api key of an admin, as for `devicePublicUrls`:
+
+```yaml
+rollouts:
+  apiKeySecret: {name: openbalena-device-proxy, key: apiKey}
+```
+
+The state is kept in the bucket `osUpdates.metadataBucket`: a rollout goes on after a restart of the pod. Run only one
+replica of the ui.
+
 **Device webhook (`deviceWebhook`).** openBalena has no hook for devices that go offline. The core chart can run a small
 service that reads the state of all devices from the api every minute and POSTs an event to `deviceWebhook.url`:
 
