@@ -71,6 +71,11 @@ spec:
               t=/usr/src/app/config/confd/templates/env.tmpl
               grep -q '^NODE_OPTIONS=' $t || printf '\nNODE_OPTIONS=%s\n' '{{ join " " . }}' >> $t
               {{- end }}
+              # snappy (compresses the device logs) brings its own allocator, mimalloc. On nodes with transparent
+              # huge pages set to "always" it keeps 4 MB for each of the api's 128 libuv threads: 512 MB per
+              # worker outside the heap that api.maxOldSpaceMb caps. Without huge pages it is a few MB.
+              e=/usr/src/app/config/confd/templates/env.tmpl
+              grep -q '^MIMALLOC_ALLOW_THP=' $e || printf '\nMIMALLOC_ALLOW_THP=0\n' >> $e
               # state-patch-v3: count each reported image location once. Supervisor 20.x runs core-next
               # and service-relay from one image (same content hash, two locations); the device maps
               # both to one location, the check saw 2 reported vs 1 matched image and answered 401,
