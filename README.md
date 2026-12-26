@@ -168,9 +168,10 @@ release in one API call. Usage and order: the scripts' headers. No remote recove
   To start again, set the OS target to the version the device **runs**, wait until the device has applied it (one or
   two minutes), then set the wanted version again. The Supervisor drops the release's record with its counter and
   creates a new one. An empty target does not help, it is ignored. (From the source of
-  [balena-io/helios](https://github.com/balena-io/helios), not tried yet.)
+  [balena-io/helios](https://github.com/balena-io/helios); worked on a Raspberry Pi Zero 2 W with Supervisor 20.1.2:
+  the update started seconds after the second change.)
 
-  Tested instead, on the host: stop the `core-next` container, set `"install_attempts": 0` in
+  The same by hand, on the host: stop the `core-next` container, set `"install_attempts": 0` in
   `/mnt/data/docker/volumes/<app id>_state/_data/contents/0/host/releases/<release commit>/hostapp`, start it again.
 - Do not change configuration variables while an update runs. On devices with 512 MB RAM (Raspberry Pi Zero 2 W) the
   swap was nearly full during an update and one attempt ended in an unexplained reboot; the Supervisor's own retry
