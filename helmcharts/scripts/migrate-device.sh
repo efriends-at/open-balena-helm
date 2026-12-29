@@ -350,26 +350,35 @@ ca_ensure() { # $1: where, for the log. 0 = bundle valid (repaired if needed)
 # running containers and reports them under the balenaCloud names, which openBalena does not know:
 # every state report gets a 401. Drop those rows and names; the layers stay, the Supervisor re-tags
 # the images from the new registry (no download) and reports the openBalena names.
+# Not only the registryEndpoint of the old config: devices set up in the resin.io days still have registry2.resin.io
+# there, while their images are named registry2.balena-cloud.com. Never the new registry.
+old_registries() {
+  new=$(jq -r '.registryEndpoint // empty' $D/new-config.json)
+  { jq -r '.registryEndpoint // empty' $D/config.json.balenacloud; echo registry2.balena-cloud.com; echo registry2.resin.io; } \
+    | grep . | grep -vxF "${new:-none}" | sort -u
+}
 forget_old_registry() {
-  reg=$(jq -r '.registryEndpoint // empty' $D/config.json.balenacloud)
-  [ -n "$reg" ] || { log "no registryEndpoint in the balenaCloud config, image cleanup skipped"; return 0; }
+  regs=$(old_registries)
   sv=$(balena-engine inspect -f '{{.Config.Image}}' balena_supervisor 2>/dev/null)
   [ -n "$sv" ] || { log "no balena_supervisor container, image cleanup skipped"; return 0; }
   st forgetting-old-images
   systemctl stop balena-supervisor >>$D/post-join.log 2>&1
-  balena-engine run --rm --network none --entrypoint node --env REG="$reg" \
+  balena-engine run --rm --network none --entrypoint node --env REGS="$(echo $regs)" \
     -v /mnt/data/resin-data/balena-supervisor:/data "$sv" -e '
       const s = require("/usr/src/app/node_modules/sqlite3");
       const db = new s.Database("/data/database.sqlite", s.OPEN_READWRITE);
-      db.run("DELETE FROM image WHERE name LIKE ?", [process.env.REG + "/%"], function (e) {
-        console.log(e ? "image table cleanup failed: " + e.message : "removed " + this.changes + " image rows of " + process.env.REG);
-        db.close();
-      });' >>$D/post-join.log 2>&1 || log "image table cleanup failed"
-  for ref in $(balena-engine images --digests --format '{{.Repository}}@{{.Digest}}' | grep "^$reg/" | grep -v '@<none>$' | sort -u); do
-    balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
-  done
-  for ref in $(balena-engine images --format '{{.Repository}}:{{.Tag}}' | grep "^$reg/" | grep -v ':<none>$' | sort -u); do
-    balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
+      for (const reg of process.env.REGS.split(" "))
+        db.run("DELETE FROM image WHERE name LIKE ?", [reg + "/%"], function (e) {
+          console.log(e ? "image table cleanup failed: " + e.message : "removed " + this.changes + " image rows of " + reg);
+        });
+      db.close();' >>$D/post-join.log 2>&1 || log "image table cleanup failed"
+  for reg in $regs; do
+    for ref in $(balena-engine images --digests --format '{{.Repository}}@{{.Digest}}' | grep "^$reg/" | grep -v '@<none>$' | sort -u); do
+      balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
+    done
+    for ref in $(balena-engine images --format '{{.Repository}}:{{.Tag}}' | grep "^$reg/" | grep -v ':<none>$' | sort -u); do
+      balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
+    done
   done
 }
 # The Supervisor's own app and the host app have the same uuid on balenaCloud and openBalena but another app id.
