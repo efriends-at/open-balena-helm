@@ -42,9 +42,10 @@
 #   2. writes the new config (os section and SSH keys of the old one kept, logsEndpoint set)
 #   3. starts a transient systemd unit that: os-config join -> waits for the CA store and the target API
 #      (rolls back to the balenaCloud config if the API stays unreachable for 10 min) -> update-balena-supervisor
-#      -> restarts balenaEngine (reload CAs) -> waits for the new fleet's volumes -> restores the backup
-#      -> waits until the old fleet's containers are gone -> forgets balenaCloud's registry (image names and the
-#      Supervisor's image rows; layers stay) -> verifies the host CA bundle (repairs it) -> reboots the device
+#      -> restarts balenaEngine (reload CAs) -> waits for the new fleet's volumes -> moves the backup into them
+#      -> waits until the new app's containers exist and the old fleet's are gone -> forgets balenaCloud's registry
+#      (image names and the Supervisor's image rows; layers stay) -> verifies the host CA bundle (repairs it)
+#      -> reboots the device
 #   Progress on the device: /mnt/data/ob-migration/{status,post-join.log}
 #
 # Why the CA bundle check: os-config join makes extract-balena-ca run update-ca-certificates. A second
@@ -372,6 +373,7 @@ forget_old_registry() {
           console.log(e ? "image table cleanup failed: " + e.message : "removed " + this.changes + " image rows of " + reg);
         });
       db.close();' >>$D/post-join.log 2>&1 || log "image table cleanup failed"
+  [ "$APP_READY" = 1 ] || { log "app not created yet, old image names kept"; return 0; }
   for reg in $regs; do
     for ref in $(balena-engine images --digests --format '{{.Repository}}@{{.Digest}}' | grep "^$reg/" | grep -v '@<none>$' | sort -u); do
       balena-engine rmi "$ref" >>$D/post-join.log 2>&1 || log "could not remove $ref"
@@ -398,7 +400,36 @@ forget_old_networks() {
     fi
   done
 }
+# Move the backup into place instead of copying it: same partition, so this is a rename. Copying hundreds of MB made
+# devices reset themselves half way (the card stalls the system, 10 s hardware watchdog), with an incomplete volume.
+# Through /mnt/data/docker, not /var/lib/docker: that is a bind mount of it, and mv copies between two mounts.
+restore_volume() { # $1: volume name without the app id
+  dst=/mnt/data/docker/volumes/${NEW}_$1/_data
+  [ "$dst" -ef "/var/lib/docker/volumes/${NEW}_$1/_data" ] || dst=/var/lib/docker/volumes/${NEW}_$1/_data
+  ino=$(stat -c %i $D/volumes/$1)
+  rm -rf "$dst.fresh"
+  if mv "$dst" "$dst.fresh" && mv $D/volumes/$1 "$dst"; then
+    sync
+    [ "$(stat -c %i "$dst")" = "$ino" ] && log "restored volume $1 (moved)" || log "restored volume $1 (copied)"
+    rm -rf "$dst.fresh"
+  else
+    log "RESTORE OF $1 FAILED"
+    [ -d "$dst" ] || mv "$dst.fresh" "$dst"
+  fi
+}
+# The new app's containers exist only once its images carry the new registry's name. Before that, the balenaCloud name is
+# the only one: removing it deletes the layers and the device downloads the whole app again (hours on a slow line).
+wait_new_app() {
+  st waiting-new-app
+  APP_READY=0; _a=0
+  while [ $_a -lt 360 ]; do
+    [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$NEW)" ] && { APP_READY=1; return 0; }
+    sleep 10; _a=$((_a + 1))
+  done
+  log "no container of the new app after 60 min"
+}
 finish() {
+  wait_new_app
   st waiting-old-app
   i=0
   while [ $i -lt 180 ] && [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$OLD)" ]; do sleep 10; i=$((i + 1)); done
@@ -458,8 +489,7 @@ systemctl stop balena-supervisor >>$D/post-join.log 2>&1
 ids=$(balena-engine ps -q --filter label=io.balena.app-id=$NEW)
 [ -n "$ids" ] && balena-engine stop $ids >>$D/post-join.log 2>&1
 for v in $VOLS; do
-  dst=/var/lib/docker/volumes/${NEW}_$v/_data
-  find "$dst" -mindepth 1 -maxdepth 1 -exec rm -rf {} + && cp -a $D/volumes/$v/. "$dst"/ && log "restored volume $v" || log "RESTORE OF $v FAILED"
+  restore_volume $v
 done
 [ -n "$ids" ] && balena-engine start $ids >>$D/post-join.log 2>&1
 systemctl start balena-supervisor >>$D/post-join.log 2>&1
@@ -483,12 +513,19 @@ need=\$(du -sk /var/lib/docker/volumes/\${OLD}_*/_data 2>/dev/null | awk '{s+=\$
 free=\$(df -Pk /mnt/data | awk 'NR==2 {print \$4}')
 echo "OBM_INFO volumes \${need} KiB, free \${free} KiB"
 [ "\$need" -lt \$((free - 204800)) ] || { echo "OBM_ERR not enough space on /mnt/data"; exit 1; }
+# ext4 with small blocks cannot hold much more than 150000 files in one directory: copying one that is nearly full fails
+# with "No space left on device" after a long time with the app stopped
+full=\$(find /var/lib/docker/volumes/\${OLD}_*/_data -type d -size +5120k 2>/dev/null | head -1)
+[ -z "\$full" ] || { echo "OBM_ERR too many files in \$full, clean it up first"; exit 1; }
 # The backup (app stopped, volumes copied, app started) runs as its own unit: balenaCloud's SSH proxy closes a
 # session after about 60 s without output, and an aborted session must not leave the app stopped. This session only
 # waits for the unit and prints a line every 10 s.
 cat >\$D/backup.sh <<'EOB'
 D=/mnt/data/ob-migration
 . \$D/backup.env
+# write in small portions: a large backlog of dirty pages can stall the card until the hardware watchdog resets the device
+r1=\$(sysctl -n vm.dirty_background_ratio) r2=\$(sysctl -n vm.dirty_ratio)
+sysctl -w vm.dirty_background_bytes=1048576 vm.dirty_bytes=4194304 >/dev/null
 ids=\$(balena-engine ps -q --filter label=io.balena.app-id=\$OLD)
 [ -n "\$ids" ] && balena-engine stop \$ids >/dev/null
 rc=0
@@ -498,7 +535,9 @@ for v in /var/lib/docker/volumes/\${OLD}_*; do
   rm -rf \$D/volumes/\$n && cp -a "\$v/_data" \$D/volumes/\$n || rc=1
   echo "OBM_VOL \$n \$(du -sk \$D/volumes/\$n | cut -f1) KiB"
 done
+sync
 [ -n "\$ids" ] && balena-engine start \$ids >/dev/null
+sysctl -w vm.dirty_background_ratio=\$r1 vm.dirty_ratio=\$r2 >/dev/null
 echo \$rc >\$D/backup.rc
 EOB
 echo "OLD=\$OLD" >\$D/backup.env

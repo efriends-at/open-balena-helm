@@ -597,8 +597,8 @@ what is missing. Settings added on balenaCloud after the preparation arrive with
 kept as prepared unless `--overwrite` is given.
 
 `run` backs up config.json and the app's volumes to `/mnt/data/ob-migration` on the device, joins it, rolls back to
-balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and restores the
-volumes into the new fleet's volumes. Once the balenaCloud app's containers are gone, the device reboots once: until
+balenaCloud if the new API stays unreachable for 10 minutes, switches the Supervisor image name, and moves the
+backup into the new fleet's volumes. Once the balenaCloud app's containers are gone, the device reboots once: until
 then openBalena rejects the Supervisor's first state report (it still lists the balenaCloud app), so the dashboard
 shows no OS version and Reboot/Restart fail with 502. Before that reboot it removes the balenaCloud registry's image
 names and the Supervisor's image rows for them (the layers stay): apps with the same uuid and release on both sides,
@@ -614,6 +614,17 @@ newer).
   `/mnt/data/ob-migration/backup.log`): balenaCloud's SSH proxy closes sessions after about a minute without output,
   which used to abort the backup of larger volumes and left the app stopped. The SSH session only waits and prints a
   line every 10 s.
+- **The volumes are moved back, not copied** (a rename through `/mnt/data/docker`; `mv` to its bind mount
+  `/var/lib/docker` would copy), and the backup is written in small
+  portions. Copying several hundred MB back made devices reset themselves half way, probably through the 10 s hardware
+  watchdog: the volume stayed incomplete and openBalena rejected the state reports. After the move the device
+  therefore keeps no second copy of the volumes.
+- **The old image names go only once the new app's container exists** (up to 60 min, else they stay). On a slow line the
+  Supervisor had not taken the images over yet; removing their only name deleted the layers and the device downloaded
+  the whole app again.
+- **A volume directory with far too many files** (directory over 5 MiB, roughly 100000 files) stops `run` before the
+  app is stopped: ext4 with small blocks cannot create a copy of it (`No space left on device` with free space left).
+  Clean it up on the device first.
 - **Old Supervisor networks** (`<app uuid>_default`) are removed before the reboot. The host OS and Supervisor apps
   have the same uuid on both sides but another app id, which the network carries as a label. With the old id the
   Supervisor repeats `Trying to create network with name: default, but a network with that name and a different
