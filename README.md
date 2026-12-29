@@ -622,10 +622,12 @@ newer).
 - **The old image names go only once the new app's container exists** (up to 60 min, else they stay). On a slow line the
   Supervisor had not taken the images over yet; removing their only name deleted the layers and the device downloaded
   the whole app again.
-- **A volume directory with far too many files** (directory over 3 MiB, roughly 45000 files) stops `run` before the
+- **Files not worth moving** (old request logs etc.): `--clean-dir <dir> --clean-match <regex>` deletes the files in that
+  directory of the volumes whose content matches, before the backup and while the app still runs. All others stay.
+- **A volume directory with far too many files** (over 45000, counted after that cleaning) stops `run` before the
   app is stopped: copying them takes long (the app is down meanwhile), and from about 150000 files on ext4 with small
   blocks cannot create the copy at all (`No space left on device` with free space left).
-  Clean it up on the device first.
+  Clean it up first.
 - **Old Supervisor networks** (`<app uuid>_default`) are removed before the reboot. The host OS and Supervisor apps
   have the same uuid on both sides but another app id, which the network carries as a label. With the old id the
   Supervisor repeats `Trying to create network with name: default, but a network with that name and a different

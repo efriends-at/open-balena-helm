@@ -14,6 +14,9 @@
 #   --ssh-key <file>   public key added to os.sshKeys on the device (LAN fallback access)
 #   --overwrite        overwrite variables/tags that already exist on the target with another value
 #   --no-release-copy  do not copy the device's release; the device gets the target fleet's release
+#   --clean-dir <dir> --clean-match <regex>
+#                      before the backup, delete the files in <dir> (relative to each volume of the app) whose content
+#                      matches the extended regex, e.g. logs that only slow the move down. All other files stay
 #   --yes              do not ask before touching the device (run)
 #   --fleet-synced <dir>  internal, used by `migrate-fleets.sh prepare-devices` (prepare every device of a fleet):
 #                      fleet, releases and OS releases are there already, only the device itself is prepared.
@@ -38,7 +41,8 @@
 # and prints the `balena deploy` command if the fleet has none.
 #
 # On the device, `run` (through balenaCloud's SSH):
-#   1. stops the app, copies config.json and every volume of the app to /mnt/data/ob-migration, restarts it
+#   1. deletes the files selected with --clean-dir/--clean-match, stops the app, copies config.json and every volume
+#      of the app to /mnt/data/ob-migration, restarts it
 #   2. writes the new config (os section and SSH keys of the old one kept, logsEndpoint set)
 #   3. starts a transient systemd unit that: os-config join -> waits for the CA store and the target API
 #      (rolls back to the balenaCloud config if the API stays unreachable for 10 min) -> update-balena-supervisor
@@ -67,12 +71,12 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 
-[ $# -ge 2 ] || { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 2 ] || { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 CMD=$1 UUID=$2; shift 2
 case "$CMD" in plan|prepare|run|status|render) ;; *) die "unknown command $CMD" ;; esac
 [[ "$UUID" =~ ^[0-9a-f]{32}$|^[0-9a-f]{62}$ ]] || die "pass the full device UUID (32 or 62 hex characters)"
 
-TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0 COPY_RELEASE=1 SYNCED=""
+TLD="" ORG="" FLEET="" CA="" SSH_KEY="" OVERWRITE=0 YES=0 COPY_RELEASE=1 SYNCED="" CLEAN_DIR="" CLEAN_MATCH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TLD=$2; shift 2 ;;
@@ -82,12 +86,18 @@ while [ $# -gt 0 ]; do
     --ssh-key) SSH_KEY=$2; shift 2 ;;
     --overwrite) OVERWRITE=1; shift ;;
     --no-release-copy) COPY_RELEASE=0; shift ;;
+    --clean-dir) CLEAN_DIR=$2; shift 2 ;;
+    --clean-match) CLEAN_MATCH=$2; shift 2 ;;
     --yes) YES=1; shift ;;
     --fleet-synced) SYNCED=$2; shift 2 ;;
     *) die "unknown option $1" ;;
   esac
 done
 [ -z "$SYNCED" ] || { [ "$CMD" = prepare ] && [ -d "$SYNCED" ]; } || die "--fleet-synced is for prepare, with an existing directory"
+if [ -n "$CLEAN_DIR$CLEAN_MATCH" ]; then
+  [ -n "$CLEAN_DIR" ] && [ -n "$CLEAN_MATCH" ] || die "--clean-dir and --clean-match belong together"
+  [[ "$CLEAN_DIR" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "/$CLEAN_DIR/" != */../* ]] || die "--clean-dir: a plain path inside the volume"
+fi
 [ -z "$SSH_KEY" ] || [ -f "$SSH_KEY" ] || die "SSH key $SSH_KEY not found"
 
 MIGRATION_TAG=${MIGRATION_TAG:-migrated-to-openbalena}
@@ -509,14 +519,33 @@ if [ -f \$D/status ]; then case \$(cat \$D/status) in rolled-back|join-failed) ;
 mkdir -p \$D/volumes && chmod 700 \$D
 [ -f \$D/config.json.balenacloud ] || cp /mnt/boot/config.json \$D/config.json.balenacloud
 chmod 600 \$D/config.json.balenacloud
+CLEAN_DIR='$CLEAN_DIR'
+if [ -n "\$CLEAN_DIR" ]; then
+  echo '$(printf %s "$CLEAN_MATCH" | base64 | tr -d '\n')' | base64 -d >\$D/clean.match
+  for c in /var/lib/docker/volumes/\${OLD}_*/_data/"\$CLEAN_DIR"; do
+    [ -d "\$c" ] || continue
+    # only files grep reports as matching are deleted, so a failed search deletes nothing. In the background with a line
+    # every 10 s, see the backup below; the app keeps running. balenaOS' xargs has no -0: files with odd names stay
+    n=\$(find "\$c" -type f | wc -l)
+    ( find "\$c" -type f -exec grep -lE -f \$D/clean.match {} + | grep -E '^[A-Za-z0-9_./-]+\$' | xargs -r rm -f ) 2>\$D/clean.log &
+    p=\$! w=0
+    while kill -0 \$p 2>/dev/null; do [ \$((w % 10)) -ne 0 ] || echo OBM_TICK; sleep 1; w=\$((w + 1)); done
+    wait \$p || echo "OBM_INFO cleaning \$CLEAN_DIR failed (\$D/clean.log)"
+    echo "OBM_INFO \$CLEAN_DIR: \$n files, \$(find "\$c" -type f | wc -l) left after cleaning (\$w s)"
+  done
+fi
 need=\$(du -sk /var/lib/docker/volumes/\${OLD}_*/_data 2>/dev/null | awk '{s+=\$1} END {print s+0}')
 free=\$(df -Pk /mnt/data | awk 'NR==2 {print \$4}')
 echo "OBM_INFO volumes \${need} KiB, free \${free} KiB"
 [ "\$need" -lt \$((free - 204800)) ] || { echo "OBM_ERR not enough space on /mnt/data"; exit 1; }
 # The app is stopped while its volumes are copied, about 13 min for 45000 small files (3 MiB of directory). Beyond about
 # 150000 files in one directory the copy even fails: ext4 with small blocks says "No space left on device"
-full=\$(find /var/lib/docker/volumes/\${OLD}_*/_data -type d -size +3072k 2>/dev/null | head -1)
-[ -z "\$full" ] || { echo "OBM_ERR too many files in \$full, clean it up first"; exit 1; }
+# A directory never shrinks when files are deleted, so the size only selects the ones to count
+find /var/lib/docker/volumes/\${OLD}_*/_data -type d -size +2048k 2>/dev/null >\$D/large || true
+while IFS= read -r d; do
+  n=\$(find "\$d" -maxdepth 1 | wc -l)
+  [ "\$n" -le 45000 ] || { echo "OBM_ERR too many files in \$d (\$n), clean it up first"; exit 1; }
+done <\$D/large
 # The backup (app stopped, volumes copied, app started) runs as its own unit: balenaCloud's SSH proxy closes a
 # session after about 60 s without output, and an aborted session must not leave the app stopped. This session only
 # waits for the unit and prints a line every 10 s.
