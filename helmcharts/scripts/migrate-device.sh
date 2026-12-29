@@ -513,9 +513,9 @@ need=\$(du -sk /var/lib/docker/volumes/\${OLD}_*/_data 2>/dev/null | awk '{s+=\$
 free=\$(df -Pk /mnt/data | awk 'NR==2 {print \$4}')
 echo "OBM_INFO volumes \${need} KiB, free \${free} KiB"
 [ "\$need" -lt \$((free - 204800)) ] || { echo "OBM_ERR not enough space on /mnt/data"; exit 1; }
-# ext4 with small blocks cannot hold much more than 150000 files in one directory: copying one that is nearly full fails
-# with "No space left on device" after a long time with the app stopped
-full=\$(find /var/lib/docker/volumes/\${OLD}_*/_data -type d -size +5120k 2>/dev/null | head -1)
+# The app is stopped while its volumes are copied, about 13 min for 45000 small files (3 MiB of directory). Beyond about
+# 150000 files in one directory the copy even fails: ext4 with small blocks says "No space left on device"
+full=\$(find /var/lib/docker/volumes/\${OLD}_*/_data -type d -size +3072k 2>/dev/null | head -1)
 [ -z "\$full" ] || { echo "OBM_ERR too many files in \$full, clean it up first"; exit 1; }
 # The backup (app stopped, volumes copied, app started) runs as its own unit: balenaCloud's SSH proxy closes a
 # session after about 60 s without output, and an aborted session must not leave the app stopped. This session only
