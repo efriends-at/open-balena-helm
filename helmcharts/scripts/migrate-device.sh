@@ -429,14 +429,21 @@ restore_volume() { # $1: volume name without the app id
 }
 # The new app's containers exist only once its images carry the new registry's name. Before that, the balenaCloud name is
 # the only one: removing it deletes the layers and the device downloads the whole app again (hours on a slow line).
+data_used() { df -Pk /mnt/data | awk 'NR==2 {print $3}'; }
 wait_new_app() {
   st waiting-new-app
-  APP_READY=0; _a=0
-  while [ $_a -lt 360 ]; do
+  APP_READY=0; _a=0; _used=$(data_used)
+  while [ $_a -lt 2160 ]; do
     [ -n "$(balena-engine ps -aq --filter label=io.balena.app-id=$NEW)" ] && { APP_READY=1; return 0; }
     sleep 10; _a=$((_a + 1))
+    # every 10 min. After 60 min only wait on (up to 6 h) while the download goes on: the reboot would start it over
+    if [ $((_a % 60)) -eq 0 ]; then
+      _now=$(data_used)
+      [ $_a -lt 360 ] || [ $((_now - _used)) -ge 1024 ] || break
+      _used=$_now
+    fi
   done
-  log "no container of the new app after 60 min"
+  log "no container of the new app after $((_a / 6)) min"
 }
 finish() {
   wait_new_app
