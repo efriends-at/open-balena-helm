@@ -41,6 +41,8 @@
 # and prints the `balena deploy` command if the fleet has none.
 #
 # On the device, `run` (through balenaCloud's SSH):
+#   0. checks the CA bundle, and that the device trusts and reaches the new API and registry with it. If not, nothing is
+#      changed. The checked bundle is kept and put back if the join breaks the device's bundle
 #   1. deletes the files selected with --clean-dir/--clean-match, stops the app, copies config.json and every volume
 #      of the app to /mnt/data/ob-migration, restarts it
 #   2. writes the new config (os section and SSH keys of the old one kept, logsEndpoint set)
@@ -334,23 +336,39 @@ ca_wait_idle() { _w=0; while ca_busy && [ $_w -lt 90 ]; do sleep 2; _w=$((_w + 1
 # every certificate of the bundle parses, it is not cut short (Mozilla's store alone has well over 100 roots), and
 # the API's certificate verifies with it: a spliced bundle can still parse but miss roots (curl 60). curl 60/77 =
 # bad bundle; network errors say nothing about the bundle.
-ca_certs() { grep -c 'BEGIN CERTIFICATE' $CA 2>/dev/null || echo 0; }
+ca_certs() { grep -c '^-----BEGIN CERTIFICATE-----' $CA 2>/dev/null || true; }
 ca_parsed() { openssl crl2pkcs7 -nocrl -certfile $CA 2>/dev/null | openssl pkcs7 -print_certs -noout 2>/dev/null | grep -c '^subject'; }
-ca_tls_ok() { curl -sS -m 15 -o /dev/null "$API/ping" 2>/dev/null; case $? in 60 | 77) return 1 ;; esac; return 0; }
-ca_ok() { [ -s $CA ] && [ "$(ca_certs)" -ge 100 ] && [ "$(ca_parsed)" = "$(ca_certs)" ] && ca_tls_ok; }
+ca_tls_ok() { curl -sS -m 15 --cacert $CA -o /dev/null "$API/ping" 2>/dev/null; case $? in 60 | 77) return 1 ;; esac; return 0; }
+ca_ends() { grep -c "^-----END CERTIFICATE-----" $CA 2>/dev/null; } # a splice can also swallow a BEGIN line
+ca_ok() { [ -s $CA ] && [ "$(ca_certs)" -ge 100 ] && [ "$(ca_parsed)" = "$(ca_certs)" ] && [ "$(ca_ends)" = "$(ca_certs)" ] && ca_tls_ok; }
 ca_regen() { # rebuild the bundle, never next to another writer
   ca_wait_idle
   update-ca-certificates --fresh >>$D/post-join.log 2>&1
   sync
 }
+# The bundle that was checked before the join (the device's own one plus the new balenaRootCA) replaces a broken one in
+# one step. More reliable than building it again, which is what broke it.
+ca_restore() {
+  [ -s $D/ca-certificates.crt.good ] || return 1
+  systemctl start bind-etc-ssl-certs.service >>$D/post-join.log 2>&1 # makes /etc/ssl/certs writable
+  rm -f $CA.new                                                      # left over from a killed update-ca-certificates
+  cp $D/ca-certificates.crt.good $CA.ob-migration && mv -f $CA.ob-migration $CA && sync
+}
+CA_REPAIRED=0
 ca_ensure() { # $1: where, for the log. 0 = bundle valid (repaired if needed)
   _n=0
   while [ $_n -lt 3 ]; do
     ca_wait_idle
     ca_ok && return 0
-    log "CA bundle $CA invalid ($1), regenerating"
+    log "CA bundle $CA invalid ($1): $(ca_certs) certificates, $(ca_parsed) parse"
     cp -f $CA $D/ca-certificates.crt.invalid 2>/dev/null
-    ca_regen
+    CA_REPAIRED=1
+    if [ $_n -eq 0 ] && ca_restore 2>>$D/post-join.log; then
+      log "put the CA bundle from before the join back"
+    else
+      log "regenerating the CA bundle"
+      ca_regen
+    fi
     _n=$((_n + 1))
   done
   ca_ok
@@ -474,17 +492,27 @@ st waiting-api
 ok=0; i=0
 while [ $i -lt 60 ]; do
   if curl -fsS -m 10 "$API/ping" >/dev/null 2>>$D/post-join.log; then ok=1; break; fi
-  # extract-balena-ca's update-ca-certificates can be cut short; redo it (after it has finished, never next to it)
-  if [ $i -eq 3 ] || [ $i -eq 20 ]; then ca_regen; fi
+  # extract-balena-ca's update-ca-certificates can be cut short; repair the bundle, but only if it really is broken
+  if [ $((i % 5)) -eq 0 ]; then ca_ensure waiting-api; fi
   sleep 10; i=$((i + 1))
 done
 if [ $ok -ne 1 ]; then
   st rolling-back
-  if os-config join "$(cat $D/config.json.balenacloud)" >>$D/post-join.log 2>&1; then st rolled-back; else st rollback-failed; fi
+  # a single failed attempt would leave the device between both sides, so keep trying for about 30 min
+  n=0
+  until os-config join "$(cat $D/config.json.balenacloud)" >>$D/post-join.log 2>&1; do
+    n=$((n + 1))
+    [ $n -lt 30 ] || { st rollback-failed; exit 1; }
+    ca_ensure rolling-back
+    sleep 60
+  done
+  st rolled-back
   exit 1
 fi
 # update-balena-supervisor below uses curl with the host bundle
 ca_ensure after-join || log "CA bundle still invalid after join, update-balena-supervisor will fail"
+# a Supervisor that started with the broken bundle keeps it
+[ $CA_REPAIRED -eq 0 ] || systemctl restart balena-supervisor >>$D/post-join.log 2>&1
 st switching-supervisor
 update-balena-supervisor >>$D/post-join.log 2>&1 || log "update-balena-supervisor failed (the daily timer retries)"
 # balenaEngine caches the CA store from its first TLS connection: restart so it trusts the new registry
@@ -514,6 +542,8 @@ finish
 EOS
 }
 
+ca_precheck_root() { jq -r '.balenaRootCA // empty' "$WORK/target.json" | tr -d '\n'; }
+
 stage_script() { # sent through balenaCloud SSH: backup, write config, start the unit
   local keys=[]
   [ -n "$SSH_KEY" ] && keys=$(jq -Rsc '[rtrimstr("\n")]' "$SSH_KEY")
@@ -524,6 +554,30 @@ OLD=$C_APP_ID
 for t in os-config jq systemd-run balena-engine curl openssl; do command -v \$t >/dev/null || { echo "OBM_ERR missing \$t"; exit 1; }; done
 if [ -f \$D/status ]; then case \$(cat \$D/status) in rolled-back|join-failed) ;; *) echo "OBM_ERR previous migration state: \$(cat \$D/status)"; exit 1 ;; esac; fi
 mkdir -p \$D/volumes && chmod 700 \$D
+# CA check before anything changes. The join adds openBalena's balenaRootCA, which makes the device rewrite its whole CA
+# bundle. Build the expected bundle here (own bundle plus balenaRootCA), check it against the new API and registry, and
+# keep it: the unit puts it back if the rewrite breaks the bundle.
+CA=/etc/ssl/certs/ca-certificates.crt GOOD=\$D/ca-certificates.crt.good
+rm -f \$GOOD
+echo '$(ca_precheck_root)' | base64 -d >\$D/balenaRootCA.crt
+{ cat \$CA; echo; cat \$D/balenaRootCA.crt; echo; } | grep -v '^\$' >\$GOOD.tmp || true
+nc=\$(grep -c '^-----BEGIN CERTIFICATE-----' \$GOOD.tmp || true) ne=\$(grep -c '^-----END CERTIFICATE-----' \$GOOD.tmp || true)
+np=\$(openssl crl2pkcs7 -nocrl -certfile \$GOOD.tmp 2>/dev/null | openssl pkcs7 -print_certs -noout 2>/dev/null | grep -c '^subject' || true)
+[ "\$nc" -ge 100 ] && [ "\$nc" = "\$np" ] && [ "\$nc" = "\$ne" ] || { echo "OBM_ERR CA bundle of the device is damaged (\$nc certificates, \$np parse), repair it first: update-ca-certificates --fresh"; exit 1; }
+for u in $T_API/ping https://$(jq -r '.registryEndpoint // empty' "$WORK/target.json")/v2/; do
+  [ "\$u" != https:///v2/ ] || continue
+  n=0
+  while :; do
+    rc=0; curl -sS -m 20 --cacert \$GOOD.tmp -o /dev/null "\$u" 2>\$D/ca-check.log || rc=\$?
+    [ \$rc -ne 0 ] || break
+    case \$rc in 60 | 77) echo "OBM_ERR the device does not trust the certificate of \$u (curl \$rc)"; exit 1 ;; esac
+    n=\$((n + 1)); [ \$n -lt 4 ] || { echo "OBM_ERR the device cannot reach \$u (curl \$rc)"; exit 1; }
+    sleep 5
+  done
+done
+[ "\$(df -Pk /mnt/state | awk 'NR==2 {print \$4}')" -ge 2048 ] || { echo "OBM_ERR less than 2 MiB free on /mnt/state, the CA bundle cannot be rewritten"; exit 1; }
+mv \$GOOD.tmp \$GOOD; sync
+echo "OBM_INFO CA check: \$nc certificates, API and registry trusted"
 [ -f \$D/config.json.balenacloud ] || cp /mnt/boot/config.json \$D/config.json.balenacloud
 chmod 600 \$D/config.json.balenacloud
 CLEAN_DIR='$CLEAN_DIR'
