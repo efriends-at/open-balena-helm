@@ -137,6 +137,9 @@ haproxy:
   # global connection cap per pod. Every device holds about two (VPN tunnel + log stream), plus
   # API requests. Empty = haproxy's own default, derived from the open-files limit.
   maxconn: 20000
+  # HTTP/2 for clients. Off: balena/open-balena-haproxy is still HAProxy 2.9 (end of life), which any client
+  # can crash over HTTP/2 (CVE-2026-145758, CVE-2026-145759; no fix for 2.9). Clients use HTTP/1.1 instead.
+  http2: false
   service:
     # LoadBalancer (L4, TCP passthrough - no HTTP ingress!), or ClusterIP together with
     # traefikPassthrough below or another L4 entry (localdev: the ../edge forwarder).

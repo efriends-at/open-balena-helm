@@ -187,6 +187,8 @@ file shared by both charts: [`helmcharts/values.localdev.yaml`](helmcharts/value
 - **Domain:** `dnsTld`
 - **Image versions:** `images.*`
 - **Storage sizes and class:** `storage.*`
+- **HTTP/2 (`haproxy.http2`, default off):** the haproxy image is still HAProxy 2.9 (end of life), which can be
+  crashed remotely over HTTP/2 (CVE-2026-145758, CVE-2026-145759). Turn it on only with a fixed haproxy image.
 - **haproxy exposure:** `haproxy.service.type`
 - **Resources:** `resources.*` in both charts. Every container, including init containers and the bootstrap job, has
   CPU and memory requests and a memory limit of exactly 2× the request. That satisfies LimitRanges with
