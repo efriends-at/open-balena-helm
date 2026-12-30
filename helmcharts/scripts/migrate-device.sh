@@ -41,7 +41,9 @@
 # and prints the `balena deploy` command if the fleet has none.
 #
 # On the device, `run` (through balenaCloud's SSH):
-#   0. checks the CA bundle, and that the device trusts and reaches the new API and registry with it. If not, nothing is
+#   0. checks the storage for read errors (kernel log, reads the files the join needs) and stops if there are any: a bad
+#      sector under openssl breaks the join halfway
+#      checks the CA bundle, and that the device trusts and reaches the new API and registry with it. If not, nothing is
 #      changed. The checked bundle is kept and put back if the join breaks the device's bundle
 #   1. deletes the files selected with --clean-dir/--clean-match, stops the app, copies config.json and every volume
 #      of the app to /mnt/data/ob-migration, restarts it
@@ -544,6 +546,42 @@ EOS
 
 ca_precheck_root() { jq -r '.balenaRootCA // empty' "$WORK/target.json" | tr -d '\n'; }
 
+card_check_script() { # part of stage_script: storage check, before anything on the device changes and before openssl runs
+  cat <<'EOS'
+# A device can run for years with an unreadable spot on its SD card, as long as nothing reads it. The join reads files the
+# device hardly ever uses (openssl to rebuild the CA bundle): one bad sector there stalls the device for minutes and leaves
+# it without a CA bundle, so it trusts neither side. Look for logged errors, then read those files once.
+disk=$(df -P /mnt/data | awk 'NR==2 {print $1}' | sed -E 's,^/dev/,,; s,^((mmcblk|nvme[0-9]+n)[0-9]+)p[0-9]+$,\1,; s,^(sd[a-z]+)[0-9]+$,\1,')
+storage_errors() {
+  { dmesg; journalctl -k -q --no-pager; } 2>/dev/null \
+    | grep -E "(I/O|critical medium) error, dev $disk(p?[0-9]+)?,|EXT4-fs error|Remounting filesystem read-only" || true
+}
+storage_fail() { echo "OBM_ERR storage check: $1. Replace the SD card (or the storage) before the move, do not run openssl or update-ca-certificates on the device"; exit 1; }
+storage_check_log() {
+  e=$(storage_errors)
+  [ -z "$e" ] || storage_fail "the kernel reports errors on $disk: $(echo "$e" | tail -1 | sed -E 's/^.*(critical medium error|I\/O error|EXT4-fs error|Remounting)/\1/' | cut -c1-100)"
+}
+storage_check_log
+t=$(mktemp)
+( for f in $(for c in openssl os-config update-ca-certificates curl jq systemd-run update-balena-supervisor; do command -v $c || true; done) \
+    /usr/lib/libssl.so* /usr/lib/libcrypto.so* /lib/libssl.so* /lib/libcrypto.so* /usr/lib/libcurl.so* \
+    /usr/lib/ossl-modules/* /usr/lib/ssl*/openssl.cnf /etc/ssl/openssl.cnf /etc/ca-certificates.conf /etc/ssl/certs/ca-certificates.crt; do
+    [ ! -f "$f" ] || md5sum "$f" >/dev/null 2>&1 || echo "$f"
+  done ) >$t &
+p=$! w=0
+# a healthy card needs seconds. A read that hangs cannot be killed, so do not wait for it
+while kill -0 $p 2>/dev/null; do
+  [ $w -lt 60 ] || storage_fail "reading the system files hangs"
+  [ $((w % 10)) -ne 0 ] || echo OBM_TICK
+  sleep 1; w=$((w + 1))
+done
+[ ! -s $t ] || storage_fail "cannot read $(head -1 $t)"
+rm -f $t
+storage_check_log
+echo "OBM_INFO storage check: no errors on $disk"
+EOS
+}
+
 stage_script() { # sent through balenaCloud SSH: backup, write config, start the unit
   local keys=[]
   [ -n "$SSH_KEY" ] && keys=$(jq -Rsc '[rtrimstr("\n")]' "$SSH_KEY")
@@ -552,6 +590,7 @@ set -e
 D=/mnt/data/ob-migration
 OLD=$C_APP_ID
 for t in os-config jq systemd-run balena-engine curl openssl; do command -v \$t >/dev/null || { echo "OBM_ERR missing \$t"; exit 1; }; done
+$(card_check_script)
 if [ -f \$D/status ]; then case \$(cat \$D/status) in rolled-back|join-failed) ;; *) echo "OBM_ERR previous migration state: \$(cat \$D/status)"; exit 1 ;; esac; fi
 mkdir -p \$D/volumes && chmod 700 \$D
 # CA check before anything changes. The join adds openBalena's balenaRootCA, which makes the device rewrite its whole CA

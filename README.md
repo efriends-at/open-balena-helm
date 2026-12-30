@@ -596,7 +596,11 @@ there, or that never reported an OS or Supervisor version. Failed devices are li
 what is missing. Settings added on balenaCloud after the preparation arrive with `run`; values changed since then are
 kept as prepared unless `--overwrite` is given.
 
-Before anything changes, `run` checks the device's CA bundle, and that the device trusts and reaches the new API and
+Before anything changes, `run` checks the device's storage: errors in the kernel log, and whether the system files the
+join needs can be read. If not, it stops with `storage check: ...`. Replace the SD card first: an unreadable sector under
+`openssl` can go unnoticed for years, but breaks the join halfway and leaves the device without a CA bundle.
+
+Then `run` checks the device's CA bundle, and that the device trusts and reaches the new API and
 registry with it; otherwise it stops and the device stays on balenaCloud. The join adds `balenaRootCA`, which makes
 balenaOS rewrite the whole bundle. If that breaks it, the script puts the checked bundle back.
 
