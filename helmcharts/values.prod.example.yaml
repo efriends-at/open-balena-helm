@@ -57,7 +57,7 @@ deviceWebhook:
 contractAllowlist: ""
 
 # --- dashboard chart (openbalena-ui) ---
-apiVersion: v52.2.3                     # = images.api tag of the core chart
+apiVersion: v53.2.29                    # = images.api tag of the core chart
 bootstrapUserId: "2"                    # user.id of "admin" (2 on a fresh database)
 remoteAccess:
   allowUnverifiedHostKeys: false

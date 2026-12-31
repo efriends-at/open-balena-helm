@@ -82,9 +82,15 @@ An HTTP ingress controller cannot do this, so haproxy itself is the entry point.
   and `entry.sh` re-exports `config/env`, so the env var from compose/k8s is silently ignored. On a 10-core machine
   that meant 12 node processes and 1.5 GiB for the api (3.4 GiB peak). The chart overrides the container command:
   `sed` patches that template line to `{{getenv "NUM_WORKERS"}}`, then it `exec`s the image's original
-  ENTRYPOINT+CMD (`/etc/s6-overlay/scripts/s6-init /usr/src/app/entry.sh`). Re-check this after api upgrades. The
+  ENTRYPOINT+CMD. Since api 53 that CMD loads `config/env` (`/command/envfile /usr/src/app/config/env …/entry.sh`),
+  before it `entry.sh` did; the chart handles both, so a rollback works. Re-check this after api upgrades. The
   vpn behaves the same way (`VPN_INSTANCE_COUNT` defaults to the core count), but its template honours the env var.
   With 2 workers and 2 instances: api ~480 MiB, vpn ~420 MiB.
+- **The api's environment changed with v53.** Up to v52 the api process got only the variables of its confd template,
+  which hardcoded `DB_POOL_SIZE=60` and did not pass on `RATE_LIMIT_FACTOR`: `db.poolSize` had no effect, and an api
+  behind a database role with a connection limit answered 401/500 ("too many connections") under load. v53 passes the
+  whole container environment. The chart now sets the pool size for both and no longer sets `RATE_LIMIT_FACTOR` (it
+  was 1000 and would have raised the login limit from 10 to 10,000 tries).
 - **LimitRange on target clusters.** Some clusters enforce `maxLimitRequestRatio.memory: 2` and default to a 256Mi
   limit for containers without resources, which would OOM api/vpn. All containers, including init containers and the
   hook job, therefore set explicit resources with a ratio of exactly 2. Test procedure: copy the LimitRange into a

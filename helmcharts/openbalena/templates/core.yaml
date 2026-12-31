@@ -57,6 +57,8 @@ spec:
             - -c
             - |
               sed -i 's/^NUM_WORKERS=.*/NUM_WORKERS={{ "{{" }}getenv "NUM_WORKERS"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
+              # api < 53 hardcodes DB_POOL_SIZE=60 there and ignores db.poolSize; 53+ reads the variable itself
+              sed -i 's/^DB_POOL_SIZE=.*/DB_POOL_SIZE={{ "{{" }}getenv "DB_POOL_SIZE"{{ "}}" }}/' /usr/src/app/config/confd/templates/env.tmpl
               {{- $nodeOptions := list }}
               {{- if ne (toString (.Values.api).publicAddress) "false" }}
               {{- $nodeOptions = append $nodeOptions "--import=/usr/src/app/efriends/public-address.mjs" }}
@@ -65,7 +67,7 @@ spec:
               {{- $nodeOptions = append $nodeOptions (printf "--max-old-space-size=%d" .) }}
               {{- end }}
               {{- with $nodeOptions }}
-              # The api process only gets the variables of confd's env file, so NODE_OPTIONS goes there:
+              # NODE_OPTIONS goes to confd's env file, so that only the api process gets it (api < 53 passes nothing else on):
               # api.publicAddress stores the devices' public IP (files/api-public-address.mjs),
               # api.maxOldSpaceMb caps the heap of each worker.
               t=/usr/src/app/config/confd/templates/env.tmpl
@@ -84,8 +86,10 @@ spec:
               sed -i 's/if (imageLocations\.length !== appImages\.length)/if (new Set(imageLocations).size !== appImages.length)/' $f
               grep -q 'new Set(imageLocations).size' $f || echo "WARN: state-patch-v3 image-location patch not applied (upstream changed)" >&2
               {{- if and (include "ob.dbExternal" .) .Values.db.external.pg15Compat }}
-              # db.external.pg15Compat: keep the role's search_path (public, pg_catalog)
+              # db.external.pg15Compat: keep the role's search_path (public, pg_catalog). api < 53 sets PG_SCHEMA in
+              # confd's env file, 53+ in the image
               sed -i '/^PG_SCHEMA=/d' /usr/src/app/config/confd/templates/env.tmpl
+              unset PG_SCHEMA
               {{- end }}
               {{- if ne (toString (.Values.api).rootCaOnly) "false" }}
               # api.rootCaOnly: hand devices only the private ROOT CA as balenaRootCA. Upstream exports
@@ -96,7 +100,11 @@ spec:
                 export ROOT_CA="$(openssl base64 -A < /certs/root-ca.pem)"
               fi
               {{- end }}
-              exec /etc/s6-overlay/scripts/s6-init /usr/src/app/entry.sh
+              # The image's CMD: since api 53 it loads confd's env file, before that entry.sh did
+              if grep -q load_env_file /usr/src/app/entry.sh; then
+                exec /etc/s6-overlay/scripts/s6-init /usr/src/app/entry.sh
+              fi
+              exec /etc/s6-overlay/scripts/s6-init /command/envfile /usr/src/app/config/env /usr/src/app/entry.sh
           {{- include "ob.resources" (dict "root" $ "component" "api") | nindent 10 }}
           envFrom: [{secretRef: {name: {{ include "ob.secretName" . }}}}]
           env:
@@ -113,7 +121,6 @@ spec:
             - {name: IMAGE_STORAGE_PREFIX, value: images}
             - {name: JSON_WEB_TOKEN_EXPIRY_MINUTES, value: "10080"}
             - {name: NUM_WORKERS, value: {{ .Values.api.workers | quote }}}
-            - {name: RATE_LIMIT_FACTOR, value: "1000"}
             - {name: REDIS_HOST, value: "redis:6379"}
             - {name: REDIS_IS_CLUSTER, value: "false"}
             - {name: TOKEN_AUTH_JWT_ALGO, value: ES256}

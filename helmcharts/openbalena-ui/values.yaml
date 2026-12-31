@@ -11,7 +11,7 @@ secretName: openbalena-secrets
 colocateSharedPods: false
 
 # -- exact open-balena-api version of the core chart (images.api tag), with leading "v"
-apiVersion: v52.2.3
+apiVersion: v53.2.29
 
 # -- user.id that becomes the first global-admin (the superuser created by the API is id 2 on a
 #    fresh database; check with: select id from "user" where username = 'admin').

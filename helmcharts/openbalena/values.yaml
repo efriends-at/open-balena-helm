@@ -118,11 +118,11 @@ storage:
   certManager: 100Mi
 
 images:
-  api: balena/open-balena-api:52.2.3
-  registry: balena/open-balena-registry:3.1.26
-  vpn: balena/open-balena-vpn:12.4.5
+  api: balena/open-balena-api:53.2.29
+  registry: balena/open-balena-registry:3.2.23
+  vpn: balena/open-balena-vpn:12.8.7
   db: balena/open-balena-db:8.0.34
-  s3: balena/open-balena-s3:3.0.83
+  s3: balena/open-balena-s3:3.0.100
   redis: redis:8.10-alpine
   haproxy: balena/open-balena-haproxy:4.3.19
   certManager: balena/cert-manager:0.5.5

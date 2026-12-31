@@ -11,7 +11,7 @@ with Kubernetes equivalents. [DEVELOPMENT.md](DEVELOPMENT.md) lists every deviat
 
 | Component | Version |
 |---|---|
-| openBalena | 5.0.1 (api 52.2.3, vpn 12.4.5, registry 3.1.26, …) |
+| openBalena | 5.0.1, with newer api 53.2.29, vpn 12.8.7, registry 3.2.23, s3 3.0.100 |
 | open-balena-ui | 0.10.3 ([eFriends fork](https://github.com/efriends-at/open-balena-ui) of ob-community/open-balena-ui) |
 | open-balena-postgrest | 0.1.5 |
 
@@ -242,7 +242,7 @@ nodeSelector: {kubernetes.io/arch: amd64}
 images:
   ui: ghcr.io/efriends-at/open-balena-ui:0.10.3
   postgrest: obcommunity/open-balena-postgrest:0.1.5
-apiVersion: v52.2.3                   # dashboard: must equal the core chart's api image tag
+apiVersion: v53.2.29                  # dashboard: must equal the core chart's api image tag
 ```
 
 ```bash
